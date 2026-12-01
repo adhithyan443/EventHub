@@ -30,4 +30,5 @@ type OrganizerProfile struct {
 type OrganizerProfileRepository interface {
 	Create(profile *OrganizerProfile) error
 	FindByOrganizerID(organizerID uuid.UUID) (*OrganizerProfile, error)
+	Update(profile *OrganizerProfile) error
 }

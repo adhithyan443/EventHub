@@ -252,6 +252,21 @@ func registerOrganizerRoutes(
 		organizerProfileHandler.GetProfile,
 	)
 
+	organizer.PUT(
+		"/profile",
+		organizerProfileHandler.UpdateProfile,
+	)
+
+	organizer.POST(
+		"/profile/logo",
+		organizerProfileHandler.UploadLogo,
+	)
+
+	organizer.DELETE(
+		"/profile/logo",
+		organizerProfileHandler.RemoveLogo,
+	)
+
 	// Organizer payment endpoints (protected by role ORGANIZER).
 	if organizerPaymentHandler != nil {
 		payments := organizer.Group("/payments")

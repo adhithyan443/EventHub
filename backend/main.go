@@ -366,6 +366,7 @@ func main() {
 		organizerProfileRepo,
 		organizerAddressRepo,
 		organizerBankAccountRepo,
+		txManager,
 		s3Service,
 		logger,
 	)
