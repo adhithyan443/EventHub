@@ -15,10 +15,8 @@ import {
 import RefundDetailsModal from "./components/RefundDetailsModal";
 import CancelBookingModal from "./components/CancelBookingModal";
 import InvoiceSummaryModal from "./components/InvoiceSummaryModal";
-import {
-  checkCancellationEligibility,
-  calculateExpectedRefund,
-} from "../../utils/cancellation";
+import { checkCancellationEligibility } from "../../utils/cancellation";
+import { formatCustomerVenueLocation } from "../../utils/eventDisplay";
 import notify from "../../utils/toast";
 
 const ITEMS_PER_PAGE = 5;
@@ -36,13 +34,7 @@ const formatDate = (dateStr) => {
 
 const formatVenueLocation = (event) => {
   if (!event) return "Location TBA";
-  if (event.event_type === "ONLINE") return "Online Event";
-  if (event.venue) {
-    const parts = [event.venue.city, event.venue.state].filter(Boolean);
-    if (parts.length > 0) return parts.join(", ");
-    return event.venue.name || "Venue TBA";
-  }
-  return "Venue TBA";
+  return formatCustomerVenueLocation(event);
 };
 
 export default function MyBookingsPage() {
@@ -186,6 +178,8 @@ export default function MyBookingsPage() {
     switch (s) {
       case "CONFIRMED":
         return "bg-[#008378] text-white";
+      case "PARTIALLY_CANCELLED":
+        return "bg-amber-100 text-amber-800";
       case "COMPLETED":
         return "bg-[#f2f3f6] text-[#565e74]";
       case "CANCELLED":
@@ -481,7 +475,9 @@ export default function MyBookingsPage() {
                           View Booking
                         </Link>
 
-                        {(status === "CONFIRMED" || status === "COMPLETED") && (
+                        {(status === "CONFIRMED" ||
+                          status === "PARTIALLY_CANCELLED" ||
+                          status === "COMPLETED") && (
                           <>
                             <Link
                               to={`/bookings/${bookingId}/ticket`}
@@ -499,42 +495,28 @@ export default function MyBookingsPage() {
                           </>
                         )}
 
-                        {status === "CONFIRMED" && eligibility.eligible && (
+                        {(status === "CONFIRMED" || status === "PARTIALLY_CANCELLED") &&
+                          eligibility.eligible && (
                           <button
                             type="button"
                             onClick={() => setCancellingBooking({ booking, event })}
                             className="inline-flex items-center justify-center rounded-lg border border-rose-200 bg-rose-50/70 px-4 py-2 text-xs sm:text-sm font-semibold text-rose-700 hover:bg-rose-100 hover:border-rose-300 shadow-xs transition-colors cursor-pointer"
                           >
-                            Cancel Booking
+                            {status === "PARTIALLY_CANCELLED" ? "Cancel Remaining" : "Cancel Booking"}
                           </button>
                         )}
 
-                        {(status === "CANCELLED" || status === "REFUNDED") && (
+                        {(status === "CANCELLED" ||
+                          status === "PARTIALLY_CANCELLED" ||
+                          status === "REFUNDED") && (
                           <button
                             type="button"
                             onClick={() => {
-                              const refundCalc = calculateExpectedRefund(booking);
                               setSelectedRefundBooking({
+                                bookingUuid: bookingId,
                                 id: bookingNumber,
                                 title: eventTitle,
                                 bookedOn: bookedOnDate,
-                                totalAmount,
-                                refundAmount: refundCalc.expectedRefund,
-                                refundStatus:
-                                  refundCalc.expectedRefund > 0
-                                    ? status === "REFUNDED"
-                                      ? "REFUNDED"
-                                      : "PROCESSING"
-                                    : "NO_REFUND",
-                                refundDate: bookedOnDate,
-                                refundMethod:
-                                  refundCalc.expectedRefund > 0
-                                    ? "Original Payment Method"
-                                    : "Non-refundable per policy",
-                                refundNote:
-                                  refundCalc.expectedRefund > 0
-                                    ? "Your refund has been initiated to your original payment method."
-                                    : "No refund was eligible under the event cancellation policy.",
                               });
                             }}
                             className="inline-flex items-center justify-center rounded-lg border border-[#dfe5e3] bg-white px-4 py-2 text-xs sm:text-sm font-semibold text-[#565e74] hover:bg-slate-50 hover:text-ink transition-colors cursor-pointer"
@@ -622,6 +604,7 @@ export default function MyBookingsPage() {
         <RefundDetailsModal
           booking={selectedRefundBooking}
           onClose={() => setSelectedRefundBooking(null)}
+          onRefundUpdated={() => setReloadKey((k) => k + 1)}
         />
       )}
 
@@ -631,6 +614,7 @@ export default function MyBookingsPage() {
           booking={cancellingBooking.booking}
           event={cancellingBooking.event}
           onClose={() => setCancellingBooking(null)}
+          onBookingStateChanged={() => setReloadKey((k) => k + 1)}
           onSuccess={handleCancellationSuccess}
         />
       )}

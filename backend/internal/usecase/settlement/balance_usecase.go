@@ -10,6 +10,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	domainfinance "github.com/adhithyan443/EventHub/backend/internal/domain/finance"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -70,7 +71,7 @@ func NewOrganizerBalanceUsecase(
 		eventRepo:       eventRepo,
 		bankAccountRepo: bankAccountRepo,
 		refundRepo:      refundRepo,
-		logger:          logger,
+		logger:          appLogger.WithContextRequestID(logger),
 		appLocation:     defaultLoc,
 	}, nil
 }
@@ -100,6 +101,30 @@ func (u *OrganizerBalanceUsecase) now() time.Time {
 	return time.Now()
 }
 
+type TransactionalOrganizerBalanceUsecase interface {
+	domain.OrganizerBalanceUsecase
+	GetOrganizerBalanceProjectionWithinTx(
+		ctx context.Context,
+		tx domain.TransactionRepositories,
+		userID uuid.UUID,
+	) (*domain.OrganizerBalanceProjection, error)
+	GetOrganizerBalanceProjectionExcludingWithinTx(
+		ctx context.Context,
+		tx domain.TransactionRepositories,
+		userID uuid.UUID,
+		excludeSettlement *domain.Settlement,
+	) (*domain.OrganizerBalanceProjection, error)
+}
+
+type balanceProjectionDeps struct {
+	journalRepo     domain.FinanceJournalRepository
+	organizerRepo   domain.OrganizerRepository
+	eventRepo       domain.EventRepository
+	bankAccountRepo domain.OrganizerBankAccountRepository
+	refundRepo      domain.RefundRepository
+	settlementRepo  domain.SettlementRepository
+}
+
 func (u *OrganizerBalanceUsecase) SetSettlementRepository(repo domain.SettlementRepository) {
 	u.settlementRepo = repo
 }
@@ -108,12 +133,65 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 	ctx context.Context,
 	userID uuid.UUID,
 ) (*domain.OrganizerBalanceProjection, error) {
+	deps := balanceProjectionDeps{
+		journalRepo:     u.journalRepo,
+		organizerRepo:   u.organizerRepo,
+		eventRepo:       u.eventRepo,
+		bankAccountRepo: u.bankAccountRepo,
+		refundRepo:      u.refundRepo,
+		settlementRepo:  u.settlementRepo,
+	}
+	return u.projectOrganizerBalance(ctx, deps, userID, nil)
+}
+
+// GetOrganizerBalanceProjectionWithinTx projects the organizer's financial balance using
+// repositories bound to the caller's active database transaction.
+func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjectionWithinTx(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	userID uuid.UUID,
+) (*domain.OrganizerBalanceProjection, error) {
+	return u.GetOrganizerBalanceProjectionExcludingWithinTx(ctx, tx, userID, nil)
+}
+
+// GetOrganizerBalanceProjectionExcludingWithinTx projects the organizer's financial balance
+// inside the caller's transaction while optionally excluding an already-counted in-flight settlement.
+func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjectionExcludingWithinTx(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	userID uuid.UUID,
+	excludeSettlement *domain.Settlement,
+) (*domain.OrganizerBalanceProjection, error) {
+	if tx == nil {
+		return nil, errors.New("transaction repositories cannot be nil")
+	}
+	deps := balanceProjectionDeps{
+		journalRepo:     tx.FinanceJournalRepository(),
+		organizerRepo:   tx.OrganizerRepository(),
+		eventRepo:       tx.EventRepository(),
+		bankAccountRepo: tx.OrganizerBankAccountRepository(),
+		refundRepo:      tx.RefundRepository(),
+		settlementRepo:  tx.SettlementRepository(),
+	}
+	if deps.journalRepo == nil || deps.organizerRepo == nil || deps.eventRepo == nil ||
+		deps.bankAccountRepo == nil || deps.refundRepo == nil || deps.settlementRepo == nil {
+		return nil, errors.New("all balance repositories must be bound to transaction")
+	}
+	return u.projectOrganizerBalance(ctx, deps, userID, excludeSettlement)
+}
+
+func (u *OrganizerBalanceUsecase) projectOrganizerBalance(
+	ctx context.Context,
+	deps balanceProjectionDeps,
+	userID uuid.UUID,
+	excludeSettlement *domain.Settlement,
+) (*domain.OrganizerBalanceProjection, error) {
 	if userID == uuid.Nil {
 		return nil, ErrInvalidUserID
 	}
 
 	// Step 1: Look up authenticated organizer profile
-	organizer, err := u.organizerRepo.FindByUserID(userID)
+	organizer, err := deps.organizerRepo.FindByUserID(userID)
 	if err != nil {
 		if errors.Is(err, domain.ErrOrganizerNotFound) {
 			u.logger.WarnContext(ctx, "organizer balance access denied: organizer profile not found",
@@ -133,18 +211,19 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 
 	// Step 2: Check for configured active bank account (never log full account number)
 	hasActiveBankAccount := false
-	bankAccount, bankErr := u.bankAccountRepo.FindByOrganizerID(organizer.ID)
+	bankAccount, bankErr := deps.bankAccountRepo.FindByOrganizerID(organizer.ID)
 	if bankErr == nil && bankAccount != nil && strings.TrimSpace(bankAccount.AccountNumberLast4) != "" {
 		hasActiveBankAccount = true
 	} else if bankErr != nil && !errors.Is(bankErr, domain.ErrOrganizerBankAccountNotFound) {
-		u.logger.WarnContext(ctx, "failed to query organizer bank account",
+		u.logger.ErrorContext(ctx, "failed to query organizer bank account",
 			slog.String("organizer_id", organizer.ID.String()),
 			slog.Any("error", bankErr),
 		)
+		return nil, fmt.Errorf("failed to query organizer bank account: %w", bankErr)
 	}
 
 	// Step 3: Query aggregate posted ledger balance for Account 2010 (Organizer Payable)
-	subledger, err := u.journalRepo.GetOrganizerBalance(ctx, organizer.ID)
+	subledger, err := deps.journalRepo.GetOrganizerBalance(ctx, organizer.ID)
 	if err != nil {
 		u.logger.ErrorContext(ctx, "failed to query organizer subledger balance",
 			slog.String("organizer_id", organizer.ID.String()),
@@ -154,7 +233,7 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 	}
 
 	// Step 4: Query event-level subledger balances from posted ledger entries
-	eventSubledgerList, err := u.journalRepo.GetOrganizerEventBalances(ctx, organizer.ID)
+	eventSubledgerList, err := deps.journalRepo.GetOrganizerEventBalances(ctx, organizer.ID)
 	if err != nil {
 		u.logger.ErrorContext(ctx, "failed to query organizer event balances",
 			slog.String("organizer_id", organizer.ID.String()),
@@ -168,15 +247,40 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 		eventSubledgerMap[eb.EventID] = eb
 	}
 
-	// Step 5: Query organizer events for scheduling and operational lifecycle classification
-	const maxFetchLimit = 10000
-	organizerEvents, _, err := u.eventRepo.FindByOrganizerID(organizer.ID, 1, maxFetchLimit, "", "")
-	if err != nil {
-		u.logger.ErrorContext(ctx, "failed to query organizer events for balance projection",
-			slog.String("organizer_id", organizer.ID.String()),
-			slog.Any("error", err),
-		)
-		return nil, fmt.Errorf("failed to query organizer events: %w", err)
+	// Step 5: Query all organizer events via bounded pagination so high-volume organizers are never truncated.
+	const eventPageLimit = 200
+	var organizerEvents []*domain.OrganizerEvent
+	for page := 1; ; page++ {
+		batch, totalEvents, err := deps.eventRepo.FindByOrganizerID(organizer.ID, page, eventPageLimit, "", "")
+		if err != nil {
+			u.logger.ErrorContext(ctx, "failed to query organizer events for balance projection",
+				slog.String("organizer_id", organizer.ID.String()),
+				slog.Int("page", page),
+				slog.Any("error", err),
+			)
+			return nil, fmt.Errorf("failed to query organizer events: %w", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		organizerEvents = append(organizerEvents, batch...)
+		if int64(len(organizerEvents)) >= totalEvents || len(batch) < eventPageLimit {
+			break
+		}
+	}
+
+	var excludedInFlightAmount decimal.Decimal
+	var excludedInFlightEventID *uuid.UUID
+	if excludeSettlement != nil &&
+		excludeSettlement.OrganizerID == organizer.ID &&
+		(excludeSettlement.Status == domain.SettlementStatusPending ||
+			excludeSettlement.Status == domain.SettlementStatusApproved ||
+			excludeSettlement.Status == domain.SettlementStatusProcessing) {
+		excludedInFlightAmount = excludeSettlement.Amount
+		if excludeSettlement.EventID != nil && *excludeSettlement.EventID != uuid.Nil {
+			evtID := *excludeSettlement.EventID
+			excludedInFlightEventID = &evtID
+		}
 	}
 
 	now := u.now()
@@ -218,21 +322,9 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 		}
 
 		// Pending refund protection: query in-flight refunds (PENDING or PROCESSING)
-		var inFlightHold decimal.Decimal = decimal.Zero
-		hasInFlightRefunds := false
-		refunds, rErr := u.refundRepo.FindByEventID(ctx, event.ID)
-		if rErr == nil {
-			for _, r := range refunds {
-				if r.Status == domain.RefundStatusPending || r.Status == domain.RefundStatusProcessing {
-					inFlightHold = inFlightHold.Add(r.Amount)
-					hasInFlightRefunds = true
-				}
-			}
-		} else {
-			u.logger.WarnContext(ctx, "failed to inspect refunds for in-flight protection",
-				slog.String("event_id", event.ID.String()),
-				slog.Any("error", rErr),
-			)
+		inFlightHold, hasInFlightRefunds, rErr := u.inspectInFlightRefundHold(ctx, deps.refundRepo, event.ID)
+		if rErr != nil {
+			return nil, rErr
 		}
 
 		// Retrieve ledger subledger numbers for this event (defaults to 0 if no tickets sold)
@@ -268,30 +360,12 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 			}
 
 		case domain.EventFinancialCompleted:
-			// Completed: available balance is net payable minus any in-flight refund holds and event-specific in-flight settlements
-			availBeforeSettlement := netPayable.Sub(inFlightHold)
-			if availBeforeSettlement.IsNegative() {
-				availBeforeSettlement = decimal.Zero
-			}
-			var inFlightEvt decimal.Decimal = decimal.Zero
-			if u.settlementRepo != nil {
-				inFlightEvt, _ = u.settlementRepo.GetInFlightSettlementAmountForEvent(ctx, event.ID)
-			}
-			eventAvail := availBeforeSettlement.Sub(inFlightEvt)
-			if eventAvail.IsNegative() {
-				eventAvail = decimal.Zero
-			}
-			availableBalance = eventAvail
-			pendingBalance = inFlightHold
-
-			if hasInFlightRefunds {
-				ineligibilityReasons = append(ineligibilityReasons, "IN_FLIGHT_REFUNDS_PENDING")
-			}
-
-			if availableBalance.IsPositive() && !hasInFlightRefunds {
-				isEligible = true
-			} else if availableBalance.IsZero() && len(ineligibilityReasons) == 0 {
-				ineligibilityReasons = append(ineligibilityReasons, "NO_AVAILABLE_BALANCE")
+			var compErr error
+			availableBalance, pendingBalance, isEligible, ineligibilityReasons, compErr = u.evaluateCompletedEventBalance(
+				ctx, deps.settlementRepo, event.ID, netPayable, inFlightHold, hasInFlightRefunds, excludedInFlightEventID, excludedInFlightAmount,
+			)
+			if compErr != nil {
+				return nil, compErr
 			}
 
 		default:
@@ -324,9 +398,15 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 	// Safety check: include any events that have posted ledger balances but were not in the event listing
 	for _, eb := range eventSubledgerList {
 		if !seenEvents[eb.EventID] {
-			avail := eb.NetPayable
-			if avail.IsNegative() {
-				avail = decimal.Zero
+			inFlightHold, hasInFlightRefunds, rErr := u.inspectInFlightRefundHold(ctx, deps.refundRepo, eb.EventID)
+			if rErr != nil {
+				return nil, rErr
+			}
+			avail, pending, isEligible, reasons, compErr := u.evaluateCompletedEventBalance(
+				ctx, deps.settlementRepo, eb.EventID, eb.NetPayable, inFlightHold, hasInFlightRefunds, excludedInFlightEventID, excludedInFlightAmount,
+			)
+			if compErr != nil {
+				return nil, compErr
 			}
 			eventProjections = append(eventProjections, domain.EventBalanceProjection{
 				EventID:              eb.EventID,
@@ -335,12 +415,12 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 				GrossEarnings:        eb.GrossEarnings,
 				RefundsDeducted:      eb.RefundsDeducted,
 				NetPayable:           eb.NetPayable,
-				InFlightRefundHold:   decimal.Zero,
+				InFlightRefundHold:   inFlightHold,
 				AvailableBalance:     avail,
-				PendingBalance:       decimal.Zero,
+				PendingBalance:       pending,
 				Currency:             domainfinance.CurrencyINR,
-				IsEligible:           avail.IsPositive(),
-				IneligibilityReasons: nil,
+				IsEligible:           isEligible,
+				IneligibilityReasons: reasons,
 			})
 		}
 	}
@@ -369,8 +449,22 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 	}
 
 	var inFlightSettlementHold decimal.Decimal = decimal.Zero
-	if u.settlementRepo != nil {
-		inFlightSettlementHold, _ = u.settlementRepo.GetInFlightSettlementAmount(ctx, organizer.ID)
+	if deps.settlementRepo != nil {
+		var settleErr error
+		inFlightSettlementHold, settleErr = deps.settlementRepo.GetInFlightSettlementAmount(ctx, organizer.ID)
+		if settleErr != nil {
+			u.logger.ErrorContext(ctx, "failed to query organizer in-flight settlements",
+				slog.String("organizer_id", organizer.ID.String()),
+				slog.Any("error", settleErr),
+			)
+			return nil, fmt.Errorf("failed to query in-flight settlements for organizer %s: %w", organizer.ID, settleErr)
+		}
+	}
+	if excludedInFlightAmount.IsPositive() {
+		inFlightSettlementHold = inFlightSettlementHold.Sub(excludedInFlightAmount)
+		if inFlightSettlementHold.IsNegative() {
+			inFlightSettlementHold = decimal.Zero
+		}
 	}
 	totalAvailableBalance := totalAvailBeforeSettlementHold.Sub(inFlightSettlementHold)
 	if totalAvailableBalance.IsNegative() {
@@ -430,22 +524,99 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 	)
 
 	return &domain.OrganizerBalanceProjection{
-		OrganizerID:          organizer.ID,
-		Currency:             domainfinance.CurrencyINR,
-		GrossEarnings:        subledger.GrossEarnings,
-		RefundsDeducted:      subledger.RefundsDeducted,
-		NetEarnings:          subledger.NetEarnings,
-		OrganizerPayable:     subledger.NetPayable,
+		OrganizerID:            organizer.ID,
+		Currency:               domainfinance.CurrencyINR,
+		GrossEarnings:          subledger.GrossEarnings,
+		RefundsDeducted:        subledger.RefundsDeducted,
+		NetEarnings:            subledger.NetEarnings,
+		OrganizerPayable:       subledger.NetPayable,
 		SettledAmount:          subledger.SettledAmount,
 		InFlightRefundHold:     totalInFlightHold,
 		InFlightSettlementHold: inFlightSettlementHold,
 		PendingBalance:         totalPendingBalance,
-		AvailableBalance:     totalAvailableBalance,
-		EligibilityStatus:    overallEligibility,
-		EligibilityReasons:   overallReasons,
-		HasActiveBankAccount: hasActiveBankAccount,
-		EventBalances:        eventProjections,
+		AvailableBalance:       totalAvailableBalance,
+		EligibilityStatus:      overallEligibility,
+		EligibilityReasons:     overallReasons,
+		HasActiveBankAccount:   hasActiveBankAccount,
+		EventBalances:          eventProjections,
 	}, nil
 }
 
+func (u *OrganizerBalanceUsecase) inspectInFlightRefundHold(
+	ctx context.Context,
+	refundRepo domain.RefundRepository,
+	eventID uuid.UUID,
+) (decimal.Decimal, bool, error) {
+	refunds, err := refundRepo.FindByEventID(ctx, eventID)
+	if err != nil {
+		u.logger.ErrorContext(ctx, "failed to inspect refunds for in-flight protection",
+			slog.String("event_id", eventID.String()),
+			slog.Any("error", err),
+		)
+		return decimal.Zero, false, fmt.Errorf("failed to inspect refunds for event %s: %w", eventID, err)
+	}
+	inFlightHold := decimal.Zero
+	hasInFlight := false
+	for _, r := range refunds {
+		if r.Status == domain.RefundStatusPending || r.Status == domain.RefundStatusProcessing {
+			inFlightHold = inFlightHold.Add(r.Amount)
+			hasInFlight = true
+		}
+	}
+	return inFlightHold, hasInFlight, nil
+}
+
+func (u *OrganizerBalanceUsecase) evaluateCompletedEventBalance(
+	ctx context.Context,
+	settlementRepo domain.SettlementRepository,
+	eventID uuid.UUID,
+	netPayable decimal.Decimal,
+	inFlightHold decimal.Decimal,
+	hasInFlightRefunds bool,
+	excludedInFlightEventID *uuid.UUID,
+	excludedInFlightAmount decimal.Decimal,
+) (decimal.Decimal, decimal.Decimal, bool, []string, error) {
+	availBeforeSettlement := netPayable.Sub(inFlightHold)
+	if availBeforeSettlement.IsNegative() {
+		availBeforeSettlement = decimal.Zero
+	}
+	inFlightEvt := decimal.Zero
+	if settlementRepo != nil {
+		var err error
+		inFlightEvt, err = settlementRepo.GetInFlightSettlementAmountForEvent(ctx, eventID)
+		if err != nil {
+			u.logger.ErrorContext(ctx, "failed to query in-flight settlements for event",
+				slog.String("event_id", eventID.String()),
+				slog.Any("error", err),
+			)
+			return decimal.Zero, decimal.Zero, false, nil, fmt.Errorf("failed to query in-flight settlements for event %s: %w", eventID, err)
+		}
+	}
+	if excludedInFlightEventID != nil && *excludedInFlightEventID == eventID {
+		inFlightEvt = inFlightEvt.Sub(excludedInFlightAmount)
+		if inFlightEvt.IsNegative() {
+			inFlightEvt = decimal.Zero
+		}
+	}
+	availableBalance := availBeforeSettlement.Sub(inFlightEvt)
+	if availableBalance.IsNegative() {
+		availableBalance = decimal.Zero
+	}
+
+	var reasons []string
+	if hasInFlightRefunds {
+		reasons = append(reasons, "IN_FLIGHT_REFUNDS_PENDING")
+	}
+
+	isEligible := false
+	if availableBalance.IsPositive() && !hasInFlightRefunds {
+		isEligible = true
+	} else if availableBalance.IsZero() && len(reasons) == 0 {
+		reasons = append(reasons, "NO_AVAILABLE_BALANCE")
+	}
+
+	return availableBalance, inFlightHold, isEligible, reasons, nil
+}
+
 var _ domain.OrganizerBalanceUsecase = (*OrganizerBalanceUsecase)(nil)
+var _ TransactionalOrganizerBalanceUsecase = (*OrganizerBalanceUsecase)(nil)

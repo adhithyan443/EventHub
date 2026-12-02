@@ -10,6 +10,7 @@ import {
   InfoCircleIcon,
 } from "./BookingIcons";
 import { getBookingInvoice, downloadBookingInvoicePdf } from "../../../api/bookingApi";
+import { sanitizeExternalMeetingUrl } from "../../../utils/eventDisplay";
 
 export default function InvoiceSummaryModal({ bookingId, isOpen, onClose }) {
   const [invoice, setInvoice] = useState(null);
@@ -256,13 +257,23 @@ export default function InvoiceSummaryModal({ bookingId, isOpen, onClose }) {
                   )}
                   <span className="inline-flex items-center gap-1.5">
                     <LocationPinIcon className="w-3.5 h-3.5 text-[#00796d]" />
-                    {invoice.event?.is_online
-                      ? "Online Event"
-                      : [invoice.event?.venue_name, invoice.event?.venue_address]
-                          .filter(Boolean)
-                          .join(", ") || "Venue Details TBA"}
+                    {[invoice.event?.venue_name, invoice.event?.venue_address].filter(Boolean).join(", ") ||
+                      (invoice.event?.is_online ? "Online Event" : "Venue Details TBA")}
                   </span>
                 </div>
+                {sanitizeExternalMeetingUrl(invoice.event?.online_details) && (
+                  <div className="mt-2.5 pt-2.5 border-t border-teal-100 text-xs text-slate-700 break-all">
+                    <span className="font-semibold text-[#00796d]">Online Access Link: </span>
+                    <a
+                      href={sanitizeExternalMeetingUrl(invoice.event.online_details)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#00796d] underline hover:text-[#005a52]"
+                    >
+                      {sanitizeExternalMeetingUrl(invoice.event.online_details)}
+                    </a>
+                  </div>
+                )}
               </div>
 
               {/* Line Items Table */}

@@ -205,6 +205,7 @@ func main() {
 		razorpayProvider,
 		logger,
 	)
+	bookingUsecase.SetRefundProcessor(refundUsecase)
 
 	refundReconciliationWorker := worker.NewRefundReconciliationWorker(
 		refundUsecase,

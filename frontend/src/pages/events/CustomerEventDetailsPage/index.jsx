@@ -12,7 +12,11 @@ import {
 } from "../../../api/reservationApi";
 import useAuthStore from "../../../store/authStore";
 import notify from "../../../utils/toast";
-import { isEventCompleted } from "../../../utils/eventLifecycle";
+import { isEventCompleted, resolveSalesWindowFlags } from "../../../utils/eventLifecycle";
+import {
+  formatCustomerVenueLocation,
+  formatCustomerFullVenue,
+} from "../../../utils/eventDisplay";
 
 const formatDate = (dateStr) => {
   if (!dateStr) return "Date TBA";
@@ -25,30 +29,25 @@ const formatDate = (dateStr) => {
   });
 };
 
-const parseLocalDateOnly = (dateStr) => {
-  if (!dateStr) return null;
-  const datePart = typeof dateStr === "string" ? dateStr.split("T")[0] : "";
+const formatDateOnly = (dateStr) => {
+  if (!dateStr) return "Date TBA";
+  const datePart = typeof dateStr === "string" ? dateStr.trim().split("T")[0] : "";
   const parts = datePart.split("-");
   if (parts.length === 3) {
     const year = parseInt(parts[0], 10);
     const month = parseInt(parts[1], 10) - 1;
     const day = parseInt(parts[2], 10);
-    const d = new Date(year, month, day);
-    if (!Number.isNaN(d.getTime())) return d;
+    const utcDate = new Date(Date.UTC(year, month, day));
+    if (!Number.isNaN(utcDate.getTime())) {
+      return utcDate.toLocaleDateString("en-IN", {
+        timeZone: "UTC",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      });
+    }
   }
-  const fallback = new Date(dateStr);
-  return Number.isNaN(fallback.getTime()) ? null : fallback;
-};
-
-const formatDateOnly = (dateStr) => {
-  if (!dateStr) return "Date TBA";
-  const localDate = parseLocalDateOnly(dateStr);
-  if (!localDate) return formatDate(dateStr);
-  return localDate.toLocaleDateString("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  });
+  return formatDate(dateStr);
 };
 
 const formatFullDate = (dateStr) => {
@@ -86,33 +85,9 @@ const formatScheduleTime = (schedule) => {
   return "Time TBA";
 };
 
-const formatVenueLocation = (event) => {
-  if (event.event_type === "ONLINE") return "Online Event";
-  if (event.venue) {
-    const parts = [event.venue.city, event.venue.state].filter(Boolean);
-    if (parts.length > 0) return parts.join(", ");
-    return event.venue.name || "Venue TBA";
-  }
-  return "Venue TBA";
-};
+const formatVenueLocation = (event) => formatCustomerVenueLocation(event);
 
-const formatFullVenue = (event) => {
-  if (event.event_type === "ONLINE") {
-    return event.online_url
-      ? `Online Event\nAccess URL will be provided upon booking`
-      : "Online Event\nStreaming link will be shared upon booking";
-  }
-  if (event.venue) {
-    const lines = [
-      event.venue.name,
-      event.venue.address,
-      [event.venue.city, event.venue.state, event.venue.postal_code].filter(Boolean).join(", "),
-      event.venue.country,
-    ].filter(Boolean);
-    if (lines.length > 0) return lines.join("\n");
-  }
-  return "Venue details to be announced";
-};
+const formatFullVenue = (event) => formatCustomerFullVenue(event);
 
 export default function CustomerEventDetailsPage() {
   const { eventId } = useParams();
@@ -448,23 +423,11 @@ export default function CustomerEventDetailsPage() {
     );
   }
 
-  // Derive sales dates & event timing flags
+  // Consume backend lifecycle_status and sales_status authoritatively when provided.
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-
-  const salesStartObj = parseLocalDateOnly(event.setting?.sales_start_date);
-  const salesEndObj = parseLocalDateOnly(event.setting?.sales_end_date);
-
-  const isSalesUpcoming = Boolean(salesStartObj && todayStart < salesStartObj);
-
-  let isSalesClosed = false;
-  if (salesEndObj) {
-    const salesEndDeadline = new Date(salesEndObj);
-    salesEndDeadline.setHours(23, 59, 59, 999);
-    isSalesClosed = now > salesEndDeadline;
-  }
-
-  const isEventPast = isEventCompleted(event, null, now);
+  const effectiveTZ = event.app_timezone || event.timezone || undefined;
+  const { isSalesUpcoming, isSalesClosed } = resolveSalesWindowFlags(event, now, effectiveTZ);
+  const isEventPast = isEventCompleted(event, null, now, effectiveTZ);
 
   const allSoldOut =
     event.ticket_types &&

@@ -4,20 +4,18 @@ import EventCreationStepper from "../../../components/organizer/EventCreationSte
 import EventCreationFooter from "../../../components/organizer/EventCreationFooter";
 import useEventCreationStore from "../../../store/eventCreationStore";
 import { ORGANIZER_ROUTES } from "../../../constants/eventConstants";
+import {
+  MAX_HIGHLIGHTS_LENGTH,
+  MAX_RULES_LENGTH,
+  VALID_CANCELLATION_DEADLINES,
+  validateAttendeeInformation,
+  validateCancellationPolicy,
+  validateEventRules,
+} from "../../../utils/eventValidation";
 
-const MAX_HIGHLIGHTS_LENGTH = 1000;
-const MAX_RULES_LENGTH = 1000;
 const MAX_CONTACT_NAME_LENGTH = 100;
 const MAX_PHONE_LENGTH = 20;
 
-const VALID_CANCELLATION_DEADLINES = [
-  "24 hours before event",
-  "48 hours before event",
-  "7 days before event",
-  "14 days before event",
-];
-
-const VALID_REFUND_POLICIES = ["FULL", "PARTIAL", "NO_REFUND"];
 const VALID_VISIBILITIES = ["PUBLIC", "PRIVATE"];
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -27,6 +25,7 @@ export default function CreateEventStep2DetailsPage() {
   const navigate = useNavigate();
 
   const [validationError, setValidationError] = useState("");
+  const [partialRefundTouched, setPartialRefundTouched] = useState(false);
 
   const dateTime = useEventCreationStore((state) => state.dateTime);
   const updateDateTime = useEventCreationStore(
@@ -52,12 +51,27 @@ export default function CreateEventStep2DetailsPage() {
       eventDetails.cancellationPolicy !== null
       ? eventDetails.cancellationPolicy
       : {
-        allowCancellation: true,
+        allowCancellation: false,
         cancellationDeadline: "",
-        refundPolicy: "",
-        refundPercentage: "",
+        refundPolicy: "NO_REFUND",
+        refundPercentage: 0,
         organizerPolicyAccepted: false,
       };
+
+  const rawPartialPct = cancellation.refundPercentage;
+  const hasPartialPctValue =
+    rawPartialPct !== undefined &&
+    rawPartialPct !== null &&
+    String(rawPartialPct).trim() !== "";
+  const partialPercentageError =
+    cancellation.allowCancellation &&
+    cancellation.refundPolicy === "PARTIAL" &&
+    (hasPartialPctValue || partialRefundTouched || Boolean(validationError))
+      ? validateCancellationPolicy({
+          ...cancellation,
+          cancellationDeadline: VALID_CANCELLATION_DEADLINES[0],
+        })
+      : null;
 
   const handleBack = () => {
     setValidationError("");
@@ -188,16 +202,21 @@ export default function CreateEventStep2DetailsPage() {
 
     /*
      * ---------------------------------------------------------
-     * 4. EVENT RULES VALIDATION
+     * 4. EVENT RULES & ATTENDEE INFORMATION VALIDATION
      * ---------------------------------------------------------
      */
 
-    const rules = eventDetails.rules?.trim() || "";
+    const rulesError = validateEventRules(eventDetails.rules);
+    if (rulesError) {
+      setValidationError(rulesError);
+      return;
+    }
 
-    if (rules.length > MAX_RULES_LENGTH) {
-      setValidationError(
-        `Event rules cannot exceed ${MAX_RULES_LENGTH} characters.`
-      );
+    const attendeeInfoError = validateAttendeeInformation(
+      eventDetails.attendeeInformation
+    );
+    if (attendeeInfoError) {
+      setValidationError(attendeeInfoError);
       return;
     }
 
@@ -280,95 +299,12 @@ export default function CreateEventStep2DetailsPage() {
      * ---------------------------------------------------------
      */
 
-    if (!eventDetails.cancellationPolicy) {
-      setValidationError(
-        "Please configure the cancellation policy."
-      );
+    const cancellationError = validateCancellationPolicy(
+      eventDetails.cancellationPolicy
+    );
+    if (cancellationError) {
+      setValidationError(cancellationError);
       return;
-    }
-
-    /*
-     * allowCancellation must be an actual boolean.
-     */
-    if (typeof cancellation.allowCancellation !== "boolean") {
-      setValidationError(
-        "Please select whether ticket cancellation is allowed."
-      );
-      return;
-    }
-
-    /*
-     * When cancellation is enabled, validate all
-     * cancellation configuration.
-     */
-    if (cancellation.allowCancellation) {
-      if (!cancellation.cancellationDeadline) {
-        setValidationError(
-          "Please select a cancellation deadline."
-        );
-        return;
-      }
-
-      if (
-        !VALID_CANCELLATION_DEADLINES.includes(
-          cancellation.cancellationDeadline
-        )
-      ) {
-        setValidationError(
-          "Please select a valid cancellation deadline."
-        );
-        return;
-      }
-
-      if (!cancellation.refundPolicy) {
-        setValidationError(
-          "Please select a refund policy."
-        );
-        return;
-      }
-
-      if (!VALID_REFUND_POLICIES.includes(cancellation.refundPolicy)) {
-        setValidationError(
-          "Please select a valid refund policy."
-        );
-        return;
-      }
-
-      /*
-       * Partial refund requires a valid percentage.
-       */
-      if (cancellation.refundPolicy === "PARTIAL") {
-        const refundPercentage = Number(
-          cancellation.refundPercentage
-        );
-
-        if (!Number.isFinite(refundPercentage)) {
-          setValidationError(
-            "Please enter a valid refund percentage."
-          );
-          return;
-        }
-
-        if (
-          refundPercentage < 1 ||
-          refundPercentage > 100
-        ) {
-          setValidationError(
-            "Refund percentage must be between 1% and 100%."
-          );
-          return;
-        }
-
-        /*
-         * Only allow whole-number percentages.
-         */
-        if (!Number.isInteger(refundPercentage)) {
-          setValidationError(
-            "Refund percentage must be a whole number."
-          );
-          return;
-        }
-      }
     }
 
     /*
@@ -600,6 +536,30 @@ export default function CreateEventStep2DetailsPage() {
                     {(eventDetails.rules?.length || 0)}/{MAX_RULES_LENGTH}
                   </span>
                 </div>
+              </div>
+
+              {/* Attendee Information */}
+              <div className="flex flex-col gap-2">
+                <label className="text-[13px] font-semibold text-[#141b2b]">
+                  Attendee Information
+                </label>
+
+                <textarea
+                  rows={3}
+                  value={eventDetails.attendeeInformation || ""}
+                  onChange={(e) => {
+                    setValidationError("");
+                    updateEventDetails({
+                      attendeeInformation: e.target.value,
+                    });
+                  }}
+                  placeholder="Optional arrival notes, gate instructions, ID requirements, or what attendees should bring..."
+                  className="w-full bg-[#f9f9ff] border border-[#bcc9c6] rounded-lg p-4 text-sm text-[#141b2b] focus:outline-none focus:border-[#00685f]"
+                />
+
+                <span className="text-[11px] text-[#565e74]">
+                  Optional practical guidance shown to attendees on the event page.
+                </span>
               </div>
             </div>
 
@@ -867,6 +827,7 @@ export default function CreateEventStep2DetailsPage() {
                               key={opt.id}
                               onClick={() => {
                                 setValidationError("");
+                                setPartialRefundTouched(false);
                                 updateCancellationPolicy({
                                   refundPolicy: opt.id,
                                 });
@@ -902,41 +863,91 @@ export default function CreateEventStep2DetailsPage() {
                       </div>
                     </div>
 
+                    {/* Synchronized Refund Percentage Feedback */}
+                    {cancellation.refundPolicy === "FULL" && (
+                      <div className="bg-[#f1f3ff] border border-[#bcc9c6] rounded-[8px] p-[13px] flex items-center justify-between">
+                        <span className="text-[14px] text-[#141b2b]">
+                          Refund Percentage
+                        </span>
+                        <span className="text-[14px] font-semibold text-[#00685f]">
+                          100% (Full Refund)
+                        </span>
+                      </div>
+                    )}
+
+                    {cancellation.refundPolicy === "NO_REFUND" && (
+                      <div className="bg-[#f1f3ff] border border-[#bcc9c6] rounded-[8px] p-[13px] flex items-center justify-between">
+                        <span className="text-[14px] text-[#141b2b]">
+                          Refund Percentage
+                        </span>
+                        <span className="text-[14px] font-semibold text-[#565e74]">
+                          0% (No Refund)
+                        </span>
+                      </div>
+                    )}
+
                     {/* Partial Refund */}
                     {cancellation.refundPolicy ===
                       "PARTIAL" && (
-                        <div className="bg-[#f1f3ff] border border-[#bcc9c6] rounded-[8px] p-[13px] flex items-center justify-between">
-                          <span className="text-[14px] text-[#141b2b]">
-                            Refund Percentage
-                          </span>
-
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="number"
-                              min="1"
-                              max="100"
-                              step="1"
-                              value={
-                                cancellation.refundPercentage ??
-                                ""
-                              }
-                              onChange={(e) => {
-                                setValidationError("");
-
-                                updateCancellationPolicy({
-                                  refundPercentage:
-                                    e.target.value === ""
-                                      ? ""
-                                      : Number(e.target.value),
-                                });
-                              }}
-                              className="w-[80px] bg-[#f9f9ff] border border-[#bcc9c6] rounded-[6px] px-[9px] py-[5px] text-center text-[14px] text-[#141b2b] focus:outline-none focus:border-[#00685f]"
-                            />
-
-                            <span className="text-[14px] text-[#565e74]">
-                              %
+                        <div className="flex flex-col gap-1.5">
+                          <div
+                            className={`bg-[#f1f3ff] border rounded-[8px] p-[13px] flex items-center justify-between ${
+                              partialPercentageError
+                                ? "border-[#ba1a1a]"
+                                : "border-[#bcc9c6]"
+                            }`}
+                          >
+                            <span className="text-[14px] text-[#141b2b]">
+                              Refund Percentage{" "}
+                              <span className="text-[#ba1a1a]">*</span>
                             </span>
+
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="number"
+                                min="1"
+                                max="99"
+                                step="1"
+                                placeholder="1-99"
+                                aria-label="Partial refund percentage"
+                                value={
+                                  cancellation.refundPercentage ??
+                                  ""
+                                }
+                                onBlur={() => setPartialRefundTouched(true)}
+                                onChange={(e) => {
+                                  setValidationError("");
+                                  setPartialRefundTouched(true);
+
+                                  updateCancellationPolicy({
+                                    refundPercentage:
+                                      e.target.value === ""
+                                        ? ""
+                                        : Number(e.target.value),
+                                  });
+                                }}
+                                className={`w-[80px] bg-[#f9f9ff] border rounded-[6px] px-[9px] py-[5px] text-center text-[14px] text-[#141b2b] focus:outline-none ${
+                                  partialPercentageError
+                                    ? "border-[#ba1a1a] focus:border-[#ba1a1a]"
+                                    : "border-[#bcc9c6] focus:border-[#00685f]"
+                                }`}
+                              />
+
+                              <span className="text-[14px] text-[#565e74]">
+                                %
+                              </span>
+                            </div>
                           </div>
+
+                          {partialPercentageError ? (
+                            <p className="text-xs font-medium text-[#ba1a1a]">
+                              {partialPercentageError}
+                            </p>
+                          ) : (
+                            <p className="text-xs text-[#565e74]">
+                              Required: enter a whole number between 1% and 99%.
+                            </p>
+                          )}
                         </div>
                       )}
                   </div>

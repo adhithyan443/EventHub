@@ -246,6 +246,20 @@ func (m *mockTicketRepo) FindOrganizerAttendees(ctx context.Context, filter doma
 	}
 	return m.attendeesResult, nil
 }
+func (m *mockTicketRepo) StreamOrganizerAttendees(ctx context.Context, filter domain.OrganizerAttendeeFilter, fn func(domain.OrganizerAttendeeListItem) error) error {
+	m.capturedFilter = filter
+	if m.err != nil {
+		return m.err
+	}
+	if m.attendeesResult != nil && fn != nil {
+		for _, item := range m.attendeesResult.Attendees {
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 func (m *mockTicketRepo) GetOrganizerAttendeeStats(ctx context.Context, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeStats, error) {
 	m.capturedFilter = filter
 	if m.err != nil {
@@ -844,5 +858,79 @@ func TestAdminBookingUsecase(t *testing.T) {
 		stats, err := u.GetAttendeeStats(ctx, domain.AdminAttendeeFilter{})
 		require.NoError(t, err)
 		assert.Equal(t, int64(200), stats.TotalIssuedTickets)
+	})
+}
+
+func TestOrganizerBookingUsecase_StreamAttendees(t *testing.T) {
+	uc, _, tRepo, oRepo, eRepo, _, _ := setupOrganizerTestEnv()
+	ctx := context.Background()
+	userID := uuid.New()
+	orgID := uuid.New()
+	eventID := uuid.New()
+	otherOrgID := uuid.New()
+	otherEventID := uuid.New()
+
+	oRepo.organizersByUserID[userID] = &domain.Organizer{
+		ID:     orgID,
+		UserID: userID,
+		Status: "APPROVED",
+	}
+	eRepo.eventsByID[eventID] = &domain.Event{
+		ID:          eventID,
+		OrganizerID: orgID,
+	}
+	eRepo.eventsByID[otherEventID] = &domain.Event{
+		ID:          otherEventID,
+		OrganizerID: otherOrgID,
+	}
+
+	t.Run("streams more than 100 attendees without pagination truncation", func(t *testing.T) {
+		attendees := make([]domain.OrganizerAttendeeListItem, 125)
+		for i := range attendees {
+			attendees[i] = domain.OrganizerAttendeeListItem{
+				TicketID:   uuid.New(),
+				TicketCode: "TCK-STREAM",
+			}
+		}
+		tRepo.attendeesResult = &domain.OrganizerAttendeeListResult{
+			Attendees: attendees,
+		}
+
+		var collected []domain.OrganizerAttendeeListItem
+		err := uc.StreamAttendees(ctx, userID, domain.OrganizerAttendeeFilter{
+			EventID:       &eventID,
+			CheckInStatus: "CHECKED_IN",
+			Page:          2,
+			Limit:         10,
+		}, func(item domain.OrganizerAttendeeListItem) error {
+			collected = append(collected, item)
+			return nil
+		})
+
+		require.NoError(t, err)
+		assert.Len(t, collected, 125)
+		assert.Equal(t, 0, tRepo.capturedFilter.Page)
+		assert.Equal(t, 0, tRepo.capturedFilter.Limit)
+		assert.Equal(t, orgID, tRepo.capturedFilter.OrganizerID)
+	})
+
+	t.Run("rejects streaming attendees for an event owned by another organizer", func(t *testing.T) {
+		err := uc.StreamAttendees(ctx, userID, domain.OrganizerAttendeeFilter{
+			EventID: &otherEventID,
+		}, func(item domain.OrganizerAttendeeListItem) error {
+			return nil
+		})
+
+		require.ErrorIs(t, err, ErrUnauthorizedEvent)
+	})
+
+	t.Run("rejects invalid check-in status filter", func(t *testing.T) {
+		err := uc.StreamAttendees(ctx, userID, domain.OrganizerAttendeeFilter{
+			CheckInStatus: "BOGUS",
+		}, func(item domain.OrganizerAttendeeListItem) error {
+			return nil
+		})
+
+		require.ErrorIs(t, err, ErrInvalidCheckInStatus)
 	})
 }

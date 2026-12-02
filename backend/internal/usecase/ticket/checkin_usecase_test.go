@@ -424,6 +424,9 @@ func (r *mockTicketRepo) MarkAsUsedIfValid(ctx context.Context, ticketID, eventI
 func (r *mockTicketRepo) FindOrganizerAttendees(ctx context.Context, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeListResult, error) {
 	return nil, nil
 }
+func (r *mockTicketRepo) StreamOrganizerAttendees(ctx context.Context, filter domain.OrganizerAttendeeFilter, fn func(domain.OrganizerAttendeeListItem) error) error {
+	return nil
+}
 func (r *mockTicketRepo) GetOrganizerAttendeeStats(ctx context.Context, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeStats, error) {
 	return nil, nil
 }

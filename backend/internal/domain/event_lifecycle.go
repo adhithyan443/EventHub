@@ -19,11 +19,18 @@ const (
 	EventLifecycleCancelled = "CANCELLED"
 )
 
+const (
+	EventSalesStatusUpcoming = "UPCOMING"
+	EventSalesStatusOpen     = "OPEN"
+	EventSalesStatusClosed   = "CLOSED"
+)
+
 var (
 	ErrMissingEventSchedule          = errors.New("event schedule is missing")
 	ErrInvalidEventSchedule          = errors.New("event schedule is invalid")
 	ErrInvalidEventPublicationStatus = errors.New("invalid event publication status")
 	ErrInvalidAppTimezone            = errors.New("invalid application timezone")
+	ErrEventCompleted                = errors.New("event has already completed")
 	ErrEventSalesNotStarted          = errors.New("ticket sales have not started yet")
 	ErrEventSalesClosed              = errors.New("ticket sales window has closed")
 )
@@ -215,6 +222,31 @@ func IsAfterSalesEndDate(now time.Time, salesEndDate *time.Time, loc *time.Locat
 	return !now.In(targetLoc).Before(exclusiveEnd)
 }
 
+// ResolveEventSalesStatus derives the ticket sales window status ("UPCOMING", "OPEN", or "CLOSED")
+// using the same APP_TIMEZONE calendar boundaries enforced by ValidateEventForNewPurchase.
+func ResolveEventSalesStatus(
+	lifecycleStatus string,
+	setting *EventSetting,
+	now time.Time,
+	loc *time.Location,
+) string {
+	lifecycle := strings.ToUpper(strings.TrimSpace(lifecycleStatus))
+	if lifecycle == EventLifecycleCompleted || lifecycle == EventLifecycleCancelled {
+		return EventSalesStatusClosed
+	}
+
+	if setting != nil {
+		if IsBeforeSalesStartDate(now, setting.SalesStartDate, loc) {
+			return EventSalesStatusUpcoming
+		}
+		if IsAfterSalesEndDate(now, setting.SalesEndDate, loc) {
+			return EventSalesStatusClosed
+		}
+	}
+
+	return EventSalesStatusOpen
+}
+
 // ValidateEventForNewPurchase verifies that an event is published, has a valid non-concluded
 // schedule in loc, and (when setting is provided) is within its configured sales window.
 func ValidateEventForNewPurchase(
@@ -236,7 +268,7 @@ func ValidateEventForNewPurchase(
 		return errors.Join(ErrInvalidReservationRequest, err)
 	}
 	if lifecycle == EventLifecycleCompleted {
-		return fmt.Errorf("%w: event has already completed", ErrInvalidReservationRequest)
+		return errors.Join(ErrInvalidReservationRequest, ErrEventCompleted)
 	}
 
 	if setting != nil {

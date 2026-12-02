@@ -73,7 +73,24 @@ export function canCancelEvent(event, rootWrapper = null) {
   return lifecycleStatus === "UPCOMING" || lifecycleStatus === "ONGOING";
 }
 
-const DEFAULT_APP_UTC_OFFSET_MINUTES = 330; // Asia/Kolkata (UTC+05:30)
+/**
+ * Default backend APP_TIMEZONE ("Asia/Kolkata").
+ * Limitation: Public/organizer event APIs do not currently return the server's
+ * configured APP_TIMEZONE or a precomputed sales_status, so client fallback helpers
+ * use DEFAULT_APP_TIMEZONE only when no timezone metadata is present in payloads.
+ */
+export const DEFAULT_APP_TIMEZONE = "Asia/Kolkata";
+
+function resolveEffectiveTimeZone(sourceOrWrapper = null, explicitTimeZone = "") {
+  const candidate =
+    explicitTimeZone ||
+    sourceOrWrapper?.app_timezone ||
+    sourceOrWrapper?.AppTimezone ||
+    sourceOrWrapper?.timezone ||
+    sourceOrWrapper?.Timezone ||
+    DEFAULT_APP_TIMEZONE;
+  return String(candidate).trim() || DEFAULT_APP_TIMEZONE;
+}
 
 function parseEventDateYMD(rawDate) {
   if (!rawDate || typeof rawDate !== "string") return null;
@@ -93,6 +110,10 @@ function parseEventDateYMD(rawDate) {
   return { year, month, day };
 }
 
+function formatYMD({ year, month, day }) {
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
 function parseClockSeconds(rawClock) {
   if (!rawClock || typeof rawClock !== "string") return null;
   const match = rawClock.trim().match(/(?:^|T)(\d{2}):(\d{2})(?::(\d{2}))?/);
@@ -107,32 +128,118 @@ function parseClockSeconds(rawClock) {
   return hours * 3600 + minutes * 60 + seconds;
 }
 
-function toAppWallClockMs(now = new Date(), utcOffsetMinutes = DEFAULT_APP_UTC_OFFSET_MINUTES) {
+function getWallClockInTimeZone(now = new Date(), timeZone = DEFAULT_APP_TIMEZONE) {
   const date = now instanceof Date ? now : new Date(now);
-  if (Number.isNaN(date.getTime())) return Number.NaN;
-  return date.getTime() + utcOffsetMinutes * 60 * 1000;
+  if (Number.isNaN(date.getTime())) return null;
+
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = formatter.formatToParts(date);
+  const lookup = {};
+  for (const part of parts) {
+    if (part.type !== "literal") {
+      lookup[part.type] = Number.parseInt(part.value, 10);
+    }
+  }
+  if (!Number.isFinite(lookup.year) || !Number.isFinite(lookup.month) || !Number.isFinite(lookup.day)) {
+    return null;
+  }
+  const hour = Number.isFinite(lookup.hour) ? lookup.hour % 24 : 0;
+  const minute = Number.isFinite(lookup.minute) ? lookup.minute : 0;
+  const second = Number.isFinite(lookup.second) ? lookup.second : 0;
+
+  return {
+    ymd: formatYMD({ year: lookup.year, month: lookup.month, day: lookup.day }),
+    wallMs: Date.UTC(lookup.year, lookup.month - 1, lookup.day, hour, minute, second, 0),
+  };
 }
 
 /**
- * Fallback lifecycle evaluation matching backend Asia/Kolkata single-day semantics.
+ * Resolves sales-window calendar boundaries in the target IANA timezone without browser-local math:
+ * - sales_start_date: sales upcoming strictly before 00:00:00 on sales_start_date.
+ * - sales_end_date: sales closed at or after 00:00:00 on the day after sales_end_date (exclusive).
+ * Matches backend domain.IsBeforeSalesStartDate / domain.IsAfterSalesEndDate.
+ */
+export function getSalesWindowState(setting, now = new Date(), timeZone = DEFAULT_APP_TIMEZONE) {
+  if (!setting) {
+    return { isSalesUpcoming: false, isSalesClosed: false };
+  }
+
+  const effectiveTZ = resolveEffectiveTimeZone(null, timeZone);
+  const wallNow = getWallClockInTimeZone(now, effectiveTZ);
+  if (!wallNow) {
+    return { isSalesUpcoming: false, isSalesClosed: false };
+  }
+
+  const startYMD = parseEventDateYMD(setting.sales_start_date ?? setting.SalesStartDate);
+  const endYMD = parseEventDateYMD(setting.sales_end_date ?? setting.SalesEndDate);
+
+  const isSalesUpcoming = Boolean(startYMD && wallNow.ymd < formatYMD(startYMD));
+  const isSalesClosed = Boolean(endYMD && wallNow.ymd > formatYMD(endYMD));
+
+  return { isSalesUpcoming, isSalesClosed };
+}
+
+export function getSalesStatus(event, rootWrapper = null) {
+  return String(
+    event?.sales_status ??
+      event?.SalesStatus ??
+      rootWrapper?.sales_status ??
+      rootWrapper?.SalesStatus ??
+      ""
+  )
+    .toUpperCase()
+    .trim();
+}
+
+/**
+ * Resolves sales window display flags (`isSalesUpcoming`, `isSalesClosed`).
+ * Uses backend `sales_status` ("UPCOMING" | "OPEN" | "CLOSED") authoritatively when
+ * present, falling back to `getSalesWindowState` only for legacy payloads.
+ */
+export function resolveSalesWindowFlags(event, now = new Date(), timeZone = DEFAULT_APP_TIMEZONE) {
+  const salesStatus = getSalesStatus(event);
+  if (salesStatus === "UPCOMING") {
+    return { isSalesUpcoming: true, isSalesClosed: false };
+  }
+  if (salesStatus === "CLOSED") {
+    return { isSalesUpcoming: false, isSalesClosed: true };
+  }
+  if (salesStatus === "OPEN") {
+    return { isSalesUpcoming: false, isSalesClosed: false };
+  }
+
+  return getSalesWindowState(event?.setting ?? event?.Setting, now, resolveEffectiveTimeZone(event, timeZone));
+}
+
+/**
+ * Fallback lifecycle evaluation matching backend single-day semantics in the target timezone.
  * Used ONLY when backend `lifecycle_status` is absent (for example, optimistic publish
  * updates or legacy payloads). Does not apply client-side overnight rollover.
  */
-export function resolveScheduleLifecycleFallback(schedule, now = new Date()) {
+export function resolveScheduleLifecycleFallback(schedule, now = new Date(), timeZone = DEFAULT_APP_TIMEZONE) {
   if (!schedule) return "";
 
   const dateStr = schedule.event_date ?? schedule.EventDate;
   const ymd = parseEventDateYMD(dateStr);
-  const nowWallMs = toAppWallClockMs(now);
-  if (!ymd || Number.isNaN(nowWallMs)) return "";
+  const wallNow = getWallClockInTimeZone(now, resolveEffectiveTimeZone(null, timeZone));
+  if (!ymd || !wallNow) return "";
 
   const isAllDay = Boolean(schedule.is_all_day ?? schedule.IsAllDay);
   const startOfDayMs = Date.UTC(ymd.year, ymd.month - 1, ymd.day, 0, 0, 0, 0);
 
   if (isAllDay) {
     const endExclusiveMs = Date.UTC(ymd.year, ymd.month - 1, ymd.day + 1, 0, 0, 0, 0);
-    if (nowWallMs < startOfDayMs) return "UPCOMING";
-    if (nowWallMs < endExclusiveMs) return "ONGOING";
+    if (wallNow.wallMs < startOfDayMs) return "UPCOMING";
+    if (wallNow.wallMs < endExclusiveMs) return "ONGOING";
     return "COMPLETED";
   }
 
@@ -144,26 +251,26 @@ export function resolveScheduleLifecycleFallback(schedule, now = new Date()) {
 
   const startMs = startOfDayMs + startSec * 1000;
   const endMs = startOfDayMs + endSec * 1000;
-  if (nowWallMs < startMs) return "UPCOMING";
-  if (nowWallMs < endMs) return "ONGOING";
+  if (wallNow.wallMs < startMs) return "UPCOMING";
+  if (wallNow.wallMs < endMs) return "ONGOING";
   return "COMPLETED";
 }
 
-export function resolveLifecycleFallback(publicationStatus, schedule, now = new Date()) {
+export function resolveLifecycleFallback(publicationStatus, schedule, now = new Date(), timeZone = DEFAULT_APP_TIMEZONE) {
   const pubStatus = String(publicationStatus || "").toUpperCase().trim();
   if (pubStatus === "CANCELLED") return "CANCELLED";
   if (pubStatus === "DRAFT") return "";
   if (pubStatus === "PUBLISHED") {
-    return resolveScheduleLifecycleFallback(schedule, now);
+    return resolveScheduleLifecycleFallback(schedule, now, timeZone);
   }
   return "";
 }
 
 /**
  * Authoritatively checks whether an event has completed using backend `lifecycle_status`
- * whenever present, falling back to single-day IST schedule evaluation only if omitted.
+ * whenever present, falling back to single-day schedule evaluation only if omitted.
  */
-export function isEventCompleted(event, rootWrapper = null, now = new Date()) {
+export function isEventCompleted(event, rootWrapper = null, now = new Date(), timeZone = "") {
   if (!event) return false;
 
   const pubStatus = getPublicationStatus(event);
@@ -174,7 +281,8 @@ export function isEventCompleted(event, rootWrapper = null, now = new Date()) {
   if (pubStatus === "CANCELLED" || lifecycleStatus === "CANCELLED") return false;
   if (pubStatus === "DRAFT") return false;
 
-  return resolveScheduleLifecycleFallback(event.schedule ?? event.Schedule, now) === "COMPLETED";
+  const effectiveTZ = resolveEffectiveTimeZone(event, timeZone) || resolveEffectiveTimeZone(rootWrapper, timeZone);
+  return resolveScheduleLifecycleFallback(event.schedule ?? event.Schedule, now, effectiveTZ) === "COMPLETED";
 }
 
 export function getScanDisabledReason(event, rootWrapper = null) {

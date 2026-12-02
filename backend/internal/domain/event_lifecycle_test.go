@@ -269,3 +269,58 @@ func TestScheduleFromTimeStrings(t *testing.T) {
 	_, err = ScheduleFromTimeStrings(time.Time{}, nil, nil, true)
 	require.ErrorIs(t, err, ErrInvalidEventSchedule)
 }
+
+func TestResolveEventSalesStatus_BoundariesAndTimezones(t *testing.T) {
+	istLoc, err := LoadEventLocation("Asia/Kolkata")
+	require.NoError(t, err)
+	utcLoc, err := LoadEventLocation("UTC")
+	require.NoError(t, err)
+	nyLoc, err := LoadEventLocation("America/New_York")
+	require.NoError(t, err)
+
+	salesStart := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	salesEnd := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	setting := &EventSetting{
+		SalesStartDate: &salesStart,
+		SalesEndDate:   &salesEnd,
+	}
+
+	t.Run("exact start and exclusive end boundaries in Asia/Kolkata", func(t *testing.T) {
+		beforeStart := time.Date(2026, 12, 4, 23, 59, 59, 999999999, istLoc)
+		assert.Equal(t, EventSalesStatusUpcoming, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, beforeStart, istLoc))
+
+		atStart := time.Date(2026, 12, 5, 0, 0, 0, 0, istLoc)
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, atStart, istLoc))
+
+		beforeEnd := time.Date(2026, 12, 10, 23, 59, 59, 999999999, istLoc)
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, beforeEnd, istLoc))
+
+		atExclusiveEnd := time.Date(2026, 12, 11, 0, 0, 0, 0, istLoc)
+		assert.Equal(t, EventSalesStatusClosed, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, atExclusiveEnd, istLoc))
+	})
+
+	t.Run("respects configured APP_TIMEZONE across timezone offsets", func(t *testing.T) {
+		// 2026-12-10 18:30:00 UTC == 2026-12-11 00:00:00 IST (CLOSED in IST, OPEN in UTC & New York)
+		instant := time.Date(2026, 12, 10, 18, 30, 0, 0, utcLoc)
+		assert.Equal(t, EventSalesStatusClosed, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, instant, istLoc))
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, instant, utcLoc))
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, instant, nyLoc))
+
+		// 2026-12-11 04:59:59 UTC == 2026-12-10 23:59:59 EST -> OPEN in America/New_York
+		nyBeforeEnd := time.Date(2026, 12, 11, 4, 59, 59, 0, utcLoc)
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, nyBeforeEnd, nyLoc))
+
+		// 2026-12-11 05:00:00 UTC == 2026-12-11 00:00:00 EST -> exclusive end reached, CLOSED in America/New_York
+		nyAtEnd := time.Date(2026, 12, 11, 5, 0, 0, 0, utcLoc)
+		assert.Equal(t, EventSalesStatusClosed, ResolveEventSalesStatus(EventLifecycleUpcoming, setting, nyAtEnd, nyLoc))
+	})
+
+	t.Run("completed or cancelled lifecycle forces CLOSED even without SalesEndDate", func(t *testing.T) {
+		openWindow := &EventSetting{}
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, istLoc)
+
+		assert.Equal(t, EventSalesStatusClosed, ResolveEventSalesStatus(EventLifecycleCompleted, openWindow, now, istLoc))
+		assert.Equal(t, EventSalesStatusClosed, ResolveEventSalesStatus(EventLifecycleCancelled, openWindow, now, istLoc))
+		assert.Equal(t, EventSalesStatusOpen, ResolveEventSalesStatus(EventLifecycleOngoing, nil, now, istLoc))
+	})
+}

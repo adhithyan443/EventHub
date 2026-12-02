@@ -9,6 +9,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	appErrors "github.com/adhithyan443/EventHub/backend/internal/errors"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	paymentUC "github.com/adhithyan443/EventHub/backend/internal/usecase/payment"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -28,7 +29,7 @@ func NewPaymentHandler(
 	return &PaymentHandler{
 		paymentUsecase: usecase,
 		razorpayKeyID:  razorpayKeyID,
-		logger:         logger,
+		logger:         appLogger.WithContextRequestID(logger),
 	}
 }
 
@@ -82,7 +83,7 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	ctx := contextWithRequestID(c)
 
 	h.logger.InfoContext(ctx, "creating payment",
 		slog.String("user_id", userID.String()),
@@ -100,13 +101,24 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 	)
 	if err != nil {
 		switch {
-		case errors.Is(err, domain.ErrInvalidPayment),
-			errors.Is(err, domain.ErrUnsupportedPaymentMethod),
-			errors.Is(err, domain.ErrInvalidReservationRequest):
-			c.Error(appErrors.NewValidationError("invalid payment request"))
-
 		case errors.Is(err, domain.ErrEventNotPublic):
 			c.Error(appErrors.NewForbiddenError("event is not publicly available"))
+
+		case errors.Is(err, domain.ErrCheckoutNotFound),
+			errors.Is(err, domain.ErrSeatReservationNotFound),
+			errors.Is(err, domain.ErrBookingNotFound),
+			errors.Is(err, domain.ErrPaymentNotFound),
+			errors.Is(err, domain.ErrEventNotFound):
+			c.Error(appErrors.NewNotFoundError("payment resource not found"))
+
+		case errors.Is(err, domain.ErrInvalidPayment),
+			errors.Is(err, domain.ErrUnsupportedPaymentMethod):
+			c.Error(appErrors.NewValidationError("invalid payment request"))
+
+		case errors.Is(err, domain.ErrInvalidReservationRequest):
+			c.Error(appErrors.NewValidationError(
+				lifecycleValidationMessage(err, "invalid payment request"),
+			))
 
 		case errors.Is(err, domain.ErrPaymentRefundPending):
 			c.Error(appErrors.NewConflictError(err.Error()))
@@ -114,17 +126,15 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 		case errors.Is(err, domain.ErrPaymentProviderUnavailable):
 			c.Error(appErrors.NewBadGatewayError("payment provider is temporarily unavailable"))
 
-		case errors.Is(err, domain.ErrCheckoutNotPayable),
-			errors.Is(err, domain.ErrPaymentAlreadyComplete),
+		case errors.Is(err, domain.ErrCheckoutNotPayable):
+			c.Error(appErrors.NewValidationError(
+				lifecycleValidationMessage(err, err.Error()),
+			))
+
+		case errors.Is(err, domain.ErrPaymentAlreadyComplete),
 			errors.Is(err, domain.ErrPaymentInProgress),
 			errors.Is(err, domain.ErrPaymentAmountMismatch):
 			c.Error(appErrors.NewValidationError(err.Error()))
-
-		case errors.Is(err, domain.ErrCheckoutNotFound),
-			errors.Is(err, domain.ErrSeatReservationNotFound),
-			errors.Is(err, domain.ErrBookingNotFound),
-			errors.Is(err, domain.ErrPaymentNotFound):
-			c.Error(appErrors.NewNotFoundError("payment resource not found"))
 
 		default:
 			h.logger.ErrorContext(ctx, "payment creation failed",
@@ -175,7 +185,7 @@ func (h *PaymentHandler) VerifyPayment(c *gin.Context) {
 	body.RazorpayPaymentID = strings.TrimSpace(body.RazorpayPaymentID)
 	body.RazorpaySignature = strings.TrimSpace(body.RazorpaySignature)
 
-	ctx := c.Request.Context()
+	ctx := contextWithRequestID(c)
 
 	result, err := h.paymentUsecase.VerifyPayment(
 		ctx,
@@ -240,9 +250,11 @@ func (h *PaymentHandler) RazorpayWebhook(c *gin.Context) {
 		maxWebhookBodySize,
 	)
 
+	ctx := contextWithRequestID(c)
+
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		h.logger.WarnContext(c.Request.Context(), "invalid Razorpay webhook body",
+		h.logger.WarnContext(ctx, "invalid Razorpay webhook body",
 			slog.Any("error", err),
 		)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook body"})
@@ -251,7 +263,7 @@ func (h *PaymentHandler) RazorpayWebhook(c *gin.Context) {
 
 	signature := c.GetHeader("X-Razorpay-Signature")
 	if !h.paymentUsecase.VerifyWebhookSignature(body, signature) {
-		h.logger.WarnContext(c.Request.Context(), "Razorpay webhook signature verification failed")
+		h.logger.WarnContext(ctx, "Razorpay webhook signature verification failed")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature"})
 		return
 	}
@@ -259,7 +271,7 @@ func (h *PaymentHandler) RazorpayWebhook(c *gin.Context) {
 	eventID := c.GetHeader("X-Razorpay-Event-Id")
 
 	if err := h.paymentUsecase.ProcessRazorpayWebhook(
-		c.Request.Context(),
+		ctx,
 		body,
 		signature,
 		eventID,
@@ -279,7 +291,7 @@ func (h *PaymentHandler) RazorpayWebhook(c *gin.Context) {
 		case errors.Is(err, domain.ErrPaymentAlreadyComplete):
 			c.JSON(http.StatusOK, gin.H{"message": "payment already complete"})
 		default:
-			h.logger.ErrorContext(c.Request.Context(), "Razorpay webhook processing failed",
+			h.logger.ErrorContext(ctx, "Razorpay webhook processing failed",
 				slog.String("event_id", eventID),
 				slog.Any("error", err),
 			)

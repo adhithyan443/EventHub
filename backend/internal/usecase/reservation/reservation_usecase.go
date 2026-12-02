@@ -2,6 +2,7 @@ package reservation
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -118,7 +119,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("event_id", req.EventID.String()),
 					slog.String("user_id", req.UserID.String()),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, domain.ErrMissingEventSchedule)
 			}
 			schedule, sErr := scheduleRepo.FindByEventID(req.EventID)
 			if sErr != nil {
@@ -127,7 +128,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("user_id", req.UserID.String()),
 					slog.String("error", sErr.Error()),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, domain.ErrMissingEventSchedule)
 			}
 
 			lifecycle, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, now, u.appLoc())
@@ -137,7 +138,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("user_id", req.UserID.String()),
 					slog.String("error", lcErr.Error()),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, lcErr)
 			}
 			if lifecycle == domain.EventLifecycleCompleted {
 				u.logger.WarnContext(ctx, "reservation rejected: event already completed",
@@ -145,7 +146,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("user_id", req.UserID.String()),
 					slog.String("lifecycle", lifecycle),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, domain.ErrEventCompleted)
 			}
 
 			// Validate that the event type is supported.
@@ -194,7 +195,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("sales_start_date", setting.SalesStartDate.Format("2006-01-02")),
 					slog.String("reason", "sales_not_started"),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, domain.ErrEventSalesNotStarted)
 			}
 
 			if domain.IsAfterSalesEndDate(now, setting.SalesEndDate, u.appLoc()) {
@@ -205,7 +206,7 @@ func (u *ReservationUsecase) CreateReservation(
 					slog.String("sales_end_date", setting.SalesEndDate.Format("2006-01-02")),
 					slog.String("reason", "sales_closed"),
 				)
-				return domain.ErrInvalidReservationRequest
+				return errors.Join(domain.ErrInvalidReservationRequest, domain.ErrEventSalesClosed)
 			}
 
 			hasSeats := len(req.SeatIDs) > 0

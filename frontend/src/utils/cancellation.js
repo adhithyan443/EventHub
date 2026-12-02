@@ -91,6 +91,104 @@ export function calculateExpectedRefund(booking) {
 }
 
 /**
+ * Filters a booking's tickets to those still eligible for cancellation (`VALID`).
+ * @param {Array} tickets
+ * @returns {Array}
+ */
+export function getEligibleCancellableTickets(tickets = []) {
+  if (!Array.isArray(tickets)) return [];
+  return tickets.filter(
+    (t) => (t?.Status ?? t?.status ?? "").toString().toUpperCase().trim() === "VALID"
+  );
+}
+
+/**
+ * Estimates refund amount for full or partial individual-ticket cancellation matching backend math.
+ * @param {object} booking
+ * @param {Array} selectedTickets
+ * @param {Array} allTickets
+ * @returns {{ expectedRefund: number, refundPolicy: string, refundPercentage: number }}
+ */
+export function calculatePartialRefundEstimate(booking, selectedTickets = [], allTickets = []) {
+  const basePolicy = calculateExpectedRefund(booking);
+  if (!booking || !Array.isArray(allTickets) || allTickets.length === 0) {
+    return basePolicy;
+  }
+  if (!Array.isArray(selectedTickets) || selectedTickets.length === 0) {
+    return { ...basePolicy, expectedRefund: 0 };
+  }
+  if (selectedTickets.length === allTickets.length) {
+    return basePolicy;
+  }
+
+  const totalPaid = Number(booking.Total ?? booking.total ?? 0);
+  const subtotal = Number(booking.Subtotal ?? booking.subtotal ?? 0);
+  if (totalPaid <= 0) {
+    return { ...basePolicy, expectedRefund: 0 };
+  }
+
+  const selectedPriceSum = selectedTickets.reduce(
+    (sum, tk) => sum + Number(tk?.Price ?? tk?.price ?? 0),
+    0
+  );
+
+  let paidPortion;
+  if (subtotal > 0 && selectedPriceSum > 0) {
+    const ratio = Math.min(1, selectedPriceSum / subtotal);
+    paidPortion = totalPaid * ratio;
+  } else {
+    paidPortion = totalPaid * (selectedTickets.length / allTickets.length);
+  }
+
+  if (basePolicy.refundPolicy === "FULL") {
+    return { ...basePolicy, expectedRefund: Number(paidPortion.toFixed(2)) };
+  }
+  if (basePolicy.refundPolicy === "PARTIAL" && basePolicy.refundPercentage > 0) {
+    return {
+      ...basePolicy,
+      expectedRefund: Number(((paidPortion * basePolicy.refundPercentage) / 100).toFixed(2)),
+    };
+  }
+  return { ...basePolicy, expectedRefund: 0 };
+}
+
+/**
+ * Summarizes backend refund records for booking UI display.
+ * @param {Array} refunds
+ */
+export function summarizeBookingRefunds(refunds = []) {
+  const list = Array.isArray(refunds) ? refunds : [];
+  let totalRefunded = 0;
+  let hasFailedRefund = false;
+  let hasInFlightRefund = false;
+  let latestRefund = null;
+
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const status = (r.status || r.Status || "").toString().toUpperCase();
+    const amt = Number(r.amount ?? r.Amount ?? 0);
+    if (status === "SUCCESS") {
+      totalRefunded += amt;
+    } else if (status === "FAILED") {
+      hasFailedRefund = true;
+    } else if (status === "PENDING" || status === "PROCESSING") {
+      hasInFlightRefund = true;
+    }
+    if (!latestRefund) {
+      latestRefund = r;
+    }
+  }
+
+  return {
+    refunds: list,
+    totalRefunded: Number(totalRefunded.toFixed(2)),
+    hasFailedRefund,
+    hasInFlightRefund,
+    latestRefund,
+  };
+}
+
+/**
  * Determines whether a booking is eligible for cancellation by the customer.
  * Evaluates booking status, cancellation allowed flag, deadline vs event time, and ticket status.
  *
@@ -105,7 +203,8 @@ export function calculateExpectedRefund(booking) {
  *   deadlineHours: number,
  *   expectedRefund: number,
  *   refundPolicy: string,
- *   refundPercentage: number
+ *   refundPercentage: number,
+ *   eligibleTicketCount: number
  * }}
  */
 export function checkCancellationEligibility(booking, eventSchedule = null, tickets = []) {
@@ -119,11 +218,16 @@ export function checkCancellationEligibility(booking, eventSchedule = null, tick
       expectedRefund: 0,
       refundPolicy: "NO_REFUND",
       refundPercentage: 0,
+      eligibleTicketCount: 0,
     };
   }
 
   const status = (booking.Status ?? booking.status ?? "PENDING").toString().toUpperCase();
-  const refundInfo = calculateExpectedRefund(booking);
+  const eligibleTickets = getEligibleCancellableTickets(tickets);
+  const refundInfo =
+    Array.isArray(tickets) && tickets.length > 0 && eligibleTickets.length > 0 && eligibleTickets.length < tickets.length
+      ? calculatePartialRefundEstimate(booking, eligibleTickets, tickets)
+      : calculateExpectedRefund(booking);
 
   const deadlineHours = Number(
     booking.CancellationDeadlineHours ??
@@ -148,17 +252,19 @@ export function checkCancellationEligibility(booking, eventSchedule = null, tick
       deadlineDate,
       deadlinePassed,
       deadlineHours,
+      eligibleTicketCount: 0,
       ...refundInfo,
     };
   }
 
-  if (status !== "CONFIRMED") {
+  if (status !== "CONFIRMED" && status !== "PARTIALLY_CANCELLED") {
     return {
       eligible: false,
       reason: `Booking cannot be cancelled in its current state (${status}).`,
       deadlineDate,
       deadlinePassed,
       deadlineHours,
+      eligibleTicketCount: 0,
       ...refundInfo,
     };
   }
@@ -175,6 +281,7 @@ export function checkCancellationEligibility(booking, eventSchedule = null, tick
       deadlineDate,
       deadlinePassed,
       deadlineHours,
+      eligibleTicketCount: 0,
       ...refundInfo,
     };
   }
@@ -186,21 +293,25 @@ export function checkCancellationEligibility(booking, eventSchedule = null, tick
       deadlineDate,
       deadlinePassed: true,
       deadlineHours,
+      eligibleTicketCount: 0,
       ...refundInfo,
     };
   }
 
   if (Array.isArray(tickets) && tickets.length > 0) {
-    const hasUsedTicket = tickets.some(
-      (t) => (t.Status ?? t.status ?? "").toString().toUpperCase() === "USED"
-    );
-    if (hasUsedTicket) {
+    if (eligibleTickets.length === 0) {
+      const hasUsed = tickets.some(
+        (t) => (t.Status ?? t.status ?? "").toString().toUpperCase() === "USED"
+      );
       return {
         eligible: false,
-        reason: "Cannot cancel booking because one or more tickets have already been used.",
+        reason: hasUsed
+          ? "Cannot cancel booking because all tickets have already been used."
+          : "All tickets in this booking have already been cancelled.",
         deadlineDate,
         deadlinePassed,
         deadlineHours,
+        eligibleTicketCount: 0,
         ...refundInfo,
       };
     }
@@ -212,6 +323,7 @@ export function checkCancellationEligibility(booking, eventSchedule = null, tick
     deadlineDate,
     deadlinePassed: false,
     deadlineHours,
+    eligibleTicketCount: eligibleTickets.length,
     ...refundInfo,
   };
 }

@@ -20,6 +20,8 @@ import {
   publishOrganizerEvent,
 } from "../../api/organizerApi";
 import { getOrganizerEventPaymentSummaries } from "../../api/organizerPaymentApi";
+import { exportOrganizerAttendeesCsv } from "../../api/organizerBookingApi";
+import { buildOrganizerAttendeesPath } from "../../utils/attendeeNavigation";
 import { findEventPaymentSummaryById } from "../../utils/paymentSummary";
 import {
   canScanEventTickets,
@@ -64,6 +66,32 @@ export default function EventDetailsPage() {
   const [publishError, setPublishError] = useState("");
 
   const [showCancelModal, setShowCancelModal] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+
+  const handleDownloadGuestlistCsv = async () => {
+    if (exportingCsv) return;
+    const targetEventId = event?.ID || eventId;
+    if (!targetEventId) {
+      notify.error("Event ID is unavailable for CSV export.");
+      return;
+    }
+
+    setExportingCsv(true);
+    try {
+      const { filename } = await exportOrganizerAttendeesCsv({
+        event_id: targetEventId,
+      });
+      notify.success(`Guestlist downloaded (${filename})`);
+    } catch (err) {
+      notify.error(
+        err?.response?.data?.message ||
+          err?.message ||
+          "Failed to download guestlist CSV."
+      );
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   const handleCancellationSuccess = async () => {
     setEvent((prev) =>
@@ -498,19 +526,23 @@ export default function EventDetailsPage() {
             <div className="flex flex-col gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  notify.info(
-                    `Downloading attendee report for ${eventData?.Title || "event"}...`
-                  )
-                }
-                className="w-full border border-[#bcc9c6] hover:bg-[#f1f3ff] text-[#141b2b] text-xs sm:text-sm font-semibold py-2.5 px-3 rounded-lg text-center transition-colors cursor-pointer"
+                onClick={handleDownloadGuestlistCsv}
+                disabled={exportingCsv}
+                className="w-full border border-[#bcc9c6] hover:bg-[#f1f3ff] text-[#141b2b] text-xs sm:text-sm font-semibold py-2.5 px-3 rounded-lg text-center transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                📥 Download Guestlist (CSV)
+                {exportingCsv ? "⏳ Downloading Guestlist (CSV)..." : "📥 Download Guestlist (CSV)"}
               </button>
 
               <button
                 type="button"
-                onClick={() => navigate(ORGANIZER_ROUTES.ATTENDEES)}
+                onClick={() =>
+                  navigate(
+                    buildOrganizerAttendeesPath(
+                      eventData?.ID || eventId,
+                      ORGANIZER_ROUTES.ATTENDEES
+                    )
+                  )
+                }
                 className="w-full border border-[#bcc9c6] hover:bg-[#f1f3ff] text-[#141b2b] text-xs sm:text-sm font-semibold py-2.5 px-3 rounded-lg text-center transition-colors cursor-pointer"
               >
                 👥 View Registered Attendees

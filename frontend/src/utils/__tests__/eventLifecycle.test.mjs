@@ -10,6 +10,9 @@ import {
   resolveScheduleLifecycleFallback,
   resolveLifecycleFallback,
   isEventCompleted,
+  getSalesWindowState,
+  getSalesStatus,
+  resolveSalesWindowFlags,
 } from "../eventLifecycle.js";
 
 describe("eventLifecycle helpers", () => {
@@ -122,5 +125,66 @@ describe("eventLifecycle helpers", () => {
       is_all_day: false,
     };
     assert.equal(resolveScheduleLifecycleFallback(invalidOvernight, istMidnightCrossed), "");
+  });
+
+  it("evaluates sales window boundaries using target timezone without browser-local date shift", () => {
+    const setting = {
+      sales_start_date: "2026-12-01T00:00:00Z",
+      sales_end_date: "2026-12-01T00:00:00Z",
+    };
+
+    // 2026-11-30T18:29:59Z == 2026-11-30 23:59:59 IST -> sales upcoming in IST
+    assert.deepEqual(getSalesWindowState(setting, new Date("2026-11-30T18:29:59Z"), "Asia/Kolkata"), {
+      isSalesUpcoming: true,
+      isSalesClosed: false,
+    });
+
+    // 2026-11-30T18:30:00Z == 2026-12-01 00:00:00 IST -> sales open in IST, still upcoming in UTC
+    assert.deepEqual(getSalesWindowState(setting, new Date("2026-11-30T18:30:00Z"), "Asia/Kolkata"), {
+      isSalesUpcoming: false,
+      isSalesClosed: false,
+    });
+    assert.deepEqual(getSalesWindowState(setting, new Date("2026-11-30T18:30:00Z"), "UTC"), {
+      isSalesUpcoming: true,
+      isSalesClosed: false,
+    });
+
+    // 2026-12-01T18:29:59Z == 2026-12-01 23:59:59 IST -> still open (no 23:59:59.999 cutoff issue)
+    assert.deepEqual(getSalesWindowState(setting, new Date("2026-12-01T18:29:59.999Z"), "Asia/Kolkata"), {
+      isSalesUpcoming: false,
+      isSalesClosed: false,
+    });
+
+    // 2026-12-01T18:30:00Z == 2026-12-02 00:00:00 IST -> exclusive end reached, sales closed
+    assert.deepEqual(getSalesWindowState(setting, new Date("2026-12-01T18:30:00Z"), "Asia/Kolkata"), {
+      isSalesUpcoming: false,
+      isSalesClosed: true,
+    });
+  });
+
+  it("consumes backend sales_status authoritatively when provided", () => {
+    const settingOpenInIST = {
+      sales_start_date: "2026-12-01T00:00:00Z",
+      sales_end_date: "2026-12-30T00:00:00Z",
+    };
+
+    const upcomingFromBackend = { sales_status: "UPCOMING", setting: settingOpenInIST };
+    assert.equal(getSalesStatus(upcomingFromBackend), "UPCOMING");
+    assert.deepEqual(resolveSalesWindowFlags(upcomingFromBackend, new Date("2026-12-10T10:00:00Z")), {
+      isSalesUpcoming: true,
+      isSalesClosed: false,
+    });
+
+    const closedFromBackend = { sales_status: "CLOSED", setting: settingOpenInIST };
+    assert.deepEqual(resolveSalesWindowFlags(closedFromBackend, new Date("2026-12-10T10:00:00Z")), {
+      isSalesUpcoming: false,
+      isSalesClosed: true,
+    });
+
+    const openFromBackend = { sales_status: "OPEN", setting: { sales_end_date: "2000-01-01T00:00:00Z" } };
+    assert.deepEqual(resolveSalesWindowFlags(openFromBackend, new Date("2026-12-10T10:00:00Z")), {
+      isSalesUpcoming: false,
+      isSalesClosed: false,
+    });
   });
 });

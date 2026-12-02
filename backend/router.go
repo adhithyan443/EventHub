@@ -304,6 +304,7 @@ func registerOrganizerRoutes(
 		attendees.Use(middleware.RequireRole("ORGANIZER"))
 		{
 			attendees.GET("/stats", organizerBookingHandler.GetAttendeeStats)
+			attendees.GET("/export", organizerBookingHandler.ExportAttendees)
 			attendees.GET("", organizerBookingHandler.ListAttendees)
 		}
 	}
@@ -679,6 +680,9 @@ func registerBookingRoutes(
 
 	bookings.GET("", bookingHandler.GetMyBookings)
 	bookings.GET("/:id", bookingHandler.GetBookingByID)
+	bookings.GET("/:id/meeting-link", bookingHandler.GetBookingMeetingAccess)
+	bookings.GET("/:id/refunds", bookingHandler.GetBookingRefunds)
+	bookings.POST("/:id/refunds/:refundId/retry", bookingHandler.RetryBookingRefund)
 	bookings.POST("/:id/cancel", bookingHandler.CancelBooking)
 	bookings.GET("/:id/qr", bookingHandler.GetBookingQR)
 	bookings.GET("/:id/download", bookingHandler.DownloadBookingPDF)

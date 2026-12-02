@@ -10,6 +10,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	domainfinance "github.com/adhithyan443/EventHub/backend/internal/domain/finance"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -22,13 +23,14 @@ var (
 )
 
 type SettlementUsecaseImpl struct {
-	txManager              domain.TransactionManager
-	settlementRepo         domain.SettlementRepository
-	organizerRepo          domain.OrganizerRepository
+	txManager                domain.TransactionManager
+	settlementRepo           domain.SettlementRepository
+	organizerRepo            domain.OrganizerRepository
 	organizerBankAccountRepo domain.OrganizerBankAccountRepository
-	balanceUsecase         domain.OrganizerBalanceUsecase
-	payoutProvider         domain.PayoutProvider
-	logger                 *slog.Logger
+	balanceUsecase           domain.OrganizerBalanceUsecase
+	payoutProvider           domain.PayoutProvider
+	logger                   *slog.Logger
+	nowFunc                  func() time.Time
 }
 
 func NewSettlementUsecase(
@@ -68,9 +70,21 @@ func NewSettlementUsecase(
 		organizerRepo:          organizerRepo,
 		organizerBankAccountRepo: organizerBankAccountRepo,
 		balanceUsecase:         balanceUsecase,
-		payoutProvider:         payoutProvider,
-		logger:                 logger,
+		payoutProvider:           payoutProvider,
+		logger:                   appLogger.WithContextRequestID(logger),
 	}, nil
+}
+
+// SetNowFunc overrides the clock function for deterministic tests.
+func (u *SettlementUsecaseImpl) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *SettlementUsecaseImpl) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // RequestSettlement creates a new PENDING settlement request for an authenticated organizer.
@@ -112,38 +126,16 @@ func (u *SettlementUsecaseImpl) RequestSettlement(
 	// 3. Atomically evaluate available balance and create settlement within database transaction
 	err = u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
 		// Acquire exclusive row lock on organizer to serialize concurrent settlement requests and prevent race conditions
-		if _, err := tx.OrganizerRepository().FindByIDForUpdate(organizer.ID); err != nil {
+		lockedOrg, err := tx.OrganizerRepository().FindByIDForUpdate(organizer.ID)
+		if err != nil {
 			return fmt.Errorf("failed to lock organizer for settlement: %w", err)
 		}
 
-		projection, err := u.balanceUsecase.GetOrganizerBalanceProjection(ctx, userID)
-		if err != nil {
-			return fmt.Errorf("failed to project organizer balance: %w", err)
+		if err := u.validateSettlementBalanceWithinTx(ctx, tx, lockedOrg, amount, eventID, nil); err != nil {
+			return err
 		}
 
-		if eventID != nil && *eventID != uuid.Nil {
-			var targetEvent *domain.EventBalanceProjection
-			for i := range projection.EventBalances {
-				if projection.EventBalances[i].EventID == *eventID {
-					targetEvent = &projection.EventBalances[i]
-					break
-				}
-			}
-
-			if targetEvent == nil || !targetEvent.IsEligible {
-				return domain.ErrEventNotEligibleForSettlement
-			}
-
-			if amount.GreaterThan(targetEvent.AvailableBalance) {
-				return domain.ErrInsufficientAvailableBalance
-			}
-		} else {
-			if amount.GreaterThan(projection.AvailableBalance) {
-				return domain.ErrInsufficientAvailableBalance
-			}
-		}
-
-		now := time.Now().UTC()
+		now := u.now()
 		settlement := &domain.Settlement{
 			ID:          uuid.New(),
 			OrganizerID: organizer.ID,
@@ -286,7 +278,7 @@ func (u *SettlementUsecaseImpl) ApproveSettlement(
 
 	var approvedSettlement *domain.Settlement
 
-	// Step 1: Transition PENDING -> APPROVED -> PROCESSING under database lock
+	// Step 1: Lock settlement and organizer, revalidate available balance inside tx, then transition PENDING -> APPROVED -> PROCESSING.
 	err := u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
 		s, err := tx.SettlementRepository().FindByIDForUpdate(ctx, settlementID)
 		if err != nil {
@@ -297,7 +289,19 @@ func (u *SettlementUsecaseImpl) ApproveSettlement(
 			return domain.ErrInvalidSettlementStatusTransition
 		}
 
-		now := time.Now().UTC()
+		organizer, err := tx.OrganizerRepository().FindByIDForUpdate(s.OrganizerID)
+		if err != nil {
+			if errors.Is(err, domain.ErrOrganizerNotFound) {
+				return domain.ErrOrganizerNotEligibleForSettlement
+			}
+			return fmt.Errorf("failed to lock organizer for settlement approval: %w", err)
+		}
+
+		if err := u.validateSettlementBalanceWithinTx(ctx, tx, organizer, s.Amount, s.EventID, s); err != nil {
+			return err
+		}
+
+		now := u.now()
 		s.Status = domain.SettlementStatusApproved
 		s.ApprovedBy = &adminUserID
 		s.ApprovedAt = &now
@@ -365,7 +369,7 @@ func (u *SettlementUsecaseImpl) RejectSettlement(
 			return domain.ErrInvalidSettlementStatusTransition
 		}
 
-		now := time.Now().UTC()
+		now := u.now()
 		s.Status = domain.SettlementStatusRejected
 		s.RejectionReason = &cleanReason
 		s.RejectedAt = &now
@@ -428,33 +432,18 @@ func (u *SettlementUsecaseImpl) RetrySettlement(
 		// Lock organizer row to prevent concurrent race conditions
 		organizer, err := tx.OrganizerRepository().FindByIDForUpdate(s.OrganizerID)
 		if err != nil {
+			if errors.Is(err, domain.ErrOrganizerNotFound) {
+				return domain.ErrOrganizerNotEligibleForSettlement
+			}
 			return fmt.Errorf("failed to lock organizer for settlement retry: %w", err)
 		}
 
-		// Re-verify that available balance still covers the settlement amount
-		projection, err := u.balanceUsecase.GetOrganizerBalanceProjection(ctx, organizer.UserID)
-		if err != nil {
-			return fmt.Errorf("failed to project organizer balance for retry: %w", err)
+		// Re-verify inside transaction that organizer, bank account, and available balance still cover the settlement.
+		if err := u.validateSettlementBalanceWithinTx(ctx, tx, organizer, s.Amount, s.EventID, nil); err != nil {
+			return err
 		}
 
-		if s.EventID != nil && *s.EventID != uuid.Nil {
-			var targetEvent *domain.EventBalanceProjection
-			for i := range projection.EventBalances {
-				if projection.EventBalances[i].EventID == *s.EventID {
-					targetEvent = &projection.EventBalances[i]
-					break
-				}
-			}
-			if targetEvent == nil || !targetEvent.IsEligible || s.Amount.GreaterThan(targetEvent.AvailableBalance) {
-				return domain.ErrInsufficientAvailableBalance
-			}
-		} else {
-			if s.Amount.GreaterThan(projection.AvailableBalance) {
-				return domain.ErrInsufficientAvailableBalance
-			}
-		}
-
-		now := time.Now().UTC()
+		now := u.now()
 		s.Status = domain.SettlementStatusProcessing
 		s.FailureReason = nil
 		s.UpdatedAt = now
@@ -482,19 +471,105 @@ func (u *SettlementUsecaseImpl) RetrySettlement(
 	return u.executePayout(ctx, retriedSettlement)
 }
 
+func (u *SettlementUsecaseImpl) validateSettlementBalanceWithinTx(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	organizer *domain.Organizer,
+	amount decimal.Decimal,
+	eventID *uuid.UUID,
+	excludeSettlement *domain.Settlement,
+) error {
+	if organizer == nil {
+		return domain.ErrOrganizerNotEligibleForSettlement
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(organizer.Status))
+	if status != "ACTIVE" && status != "APPROVED" {
+		return domain.ErrOrganizerNotEligibleForSettlement
+	}
+
+	bankRepo := tx.OrganizerBankAccountRepository()
+	if bankRepo == nil {
+		return errors.New("organizer bank account repository is not available in transaction")
+	}
+	bankAccount, bankErr := bankRepo.FindByOrganizerID(organizer.ID)
+	if bankErr != nil {
+		if errors.Is(bankErr, domain.ErrOrganizerBankAccountNotFound) {
+			return domain.ErrOrganizerNotEligibleForSettlement
+		}
+		return fmt.Errorf("failed to verify organizer bank account: %w", bankErr)
+	}
+	if bankAccount == nil || strings.TrimSpace(bankAccount.AccountNumberLast4) == "" {
+		return domain.ErrOrganizerNotEligibleForSettlement
+	}
+
+	var (
+		projection *domain.OrganizerBalanceProjection
+		err        error
+	)
+	if txBalanceUC, ok := u.balanceUsecase.(TransactionalOrganizerBalanceUsecase); ok {
+		projection, err = txBalanceUC.GetOrganizerBalanceProjectionExcludingWithinTx(ctx, tx, organizer.UserID, excludeSettlement)
+	} else {
+		projection, err = u.balanceUsecase.GetOrganizerBalanceProjection(ctx, organizer.UserID)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to project organizer balance: %w", err)
+	}
+
+	if eventID != nil && *eventID != uuid.Nil {
+		var targetEvent *domain.EventBalanceProjection
+		for i := range projection.EventBalances {
+			if projection.EventBalances[i].EventID == *eventID {
+				targetEvent = &projection.EventBalances[i]
+				break
+			}
+		}
+
+		if targetEvent == nil || !targetEvent.IsEligible {
+			return domain.ErrEventNotEligibleForSettlement
+		}
+
+		if amount.GreaterThan(targetEvent.AvailableBalance) || amount.GreaterThan(projection.AvailableBalance) {
+			return domain.ErrInsufficientAvailableBalance
+		}
+		return nil
+	}
+
+	if amount.GreaterThan(projection.AvailableBalance) {
+		return domain.ErrInsufficientAvailableBalance
+	}
+	return nil
+}
+
 // executePayout dispatches the disbursement to the payout provider and posts the double-entry journal upon success.
 func (u *SettlementUsecaseImpl) executePayout(
 	ctx context.Context,
 	settlement *domain.Settlement,
 ) (*domain.Settlement, error) {
 	bankAccount, bErr := u.organizerBankAccountRepo.FindByOrganizerID(settlement.OrganizerID)
-	accountNum := ""
-	if bErr == nil && bankAccount != nil {
-		accountNum = bankAccount.AccountNumberLast4
-	}
-	ifsc := ""
-	if bErr == nil && bankAccount != nil {
-		ifsc = bankAccount.IFSCCode
+	if bErr != nil || bankAccount == nil || strings.TrimSpace(bankAccount.AccountNumberLast4) == "" {
+		failMsg := "organizer bank account is missing or unavailable"
+		if bErr != nil && !errors.Is(bErr, domain.ErrOrganizerBankAccountNotFound) {
+			failMsg = "failed to retrieve organizer bank account"
+		}
+		u.logger.ErrorContext(ctx, "settlement_payout_bank_account_unavailable",
+			slog.String("settlement_id", settlement.ID.String()),
+			slog.String("organizer_id", settlement.OrganizerID.String()),
+			slog.Any("error", bErr),
+		)
+		_ = u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+			s, err := tx.SettlementRepository().FindByIDForUpdate(ctx, settlement.ID)
+			if err != nil {
+				return err
+			}
+			now := u.now()
+			s.Status = domain.SettlementStatusFailed
+			s.FailureReason = &failMsg
+			s.UpdatedAt = now
+			settlement = s
+			return tx.SettlementRepository().Update(ctx, s)
+		})
+		return settlement, domain.ErrOrganizerNotEligibleForSettlement
 	}
 
 	pReq := domain.PayoutRequest{
@@ -502,8 +577,8 @@ func (u *SettlementUsecaseImpl) executePayout(
 		OrganizerID:    settlement.OrganizerID,
 		Amount:         settlement.Amount,
 		Currency:       settlement.Currency,
-		AccountNumber:  accountNum,
-		IFSC:           ifsc,
+		AccountNumber:  bankAccount.AccountNumberLast4,
+		IFSC:           bankAccount.IFSCCode,
 		IdempotencyKey: fmt.Sprintf("payout:%s", settlement.ID),
 	}
 
@@ -527,7 +602,7 @@ func (u *SettlementUsecaseImpl) executePayout(
 			if err != nil {
 				return err
 			}
-			now := time.Now().UTC()
+			now := u.now()
 			s.Status = domain.SettlementStatusFailed
 			s.FailureReason = &failMsg
 			s.UpdatedAt = now
@@ -563,7 +638,7 @@ func (u *SettlementUsecaseImpl) executePayout(
 			return fmt.Errorf("failed to lookup Account 1010 (Razorpay Clearing): %w", err)
 		}
 
-		now := time.Now().UTC()
+		now := u.now()
 		amtMoney, err := domainfinance.NewMoney(s.Amount, s.Currency)
 		if err != nil {
 			return err

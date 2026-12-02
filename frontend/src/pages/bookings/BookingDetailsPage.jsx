@@ -2,13 +2,17 @@ import { useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
 import AppHeader from "../../components/layout/AppHeader";
 import Footer from "../../components/layout/Footer";
-import { getBookingById, downloadBookingPdf, downloadBookingInvoicePdf } from "../../api/bookingApi";
+import { getBookingById, downloadBookingPdf, downloadBookingInvoicePdf, retryBookingRefund } from "../../api/bookingApi";
 import { getPublicEventById } from "../../api/eventApi";
 import { getMyTickets, downloadTicketPdf } from "../../api/ticketApi";
 import BookingBreadcrumbs from "./components/BookingBreadcrumbs";
 import CancelBookingModal from "./components/CancelBookingModal";
 import InvoiceSummaryModal from "./components/InvoiceSummaryModal";
 import { checkCancellationEligibility, formatDeadlineDateTime } from "../../utils/cancellation";
+import {
+  formatCustomerVenueLocation,
+  resolveConfirmedMeetingAccess,
+} from "../../utils/eventDisplay";
 import notify from "../../utils/toast";
 import {
   CalendarIcon,
@@ -80,27 +84,65 @@ export default function BookingDetailsPage() {
   const [isDownloading, setIsDownloading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelInitialTicketIds, setCancelInitialTicketIds] = useState(null);
+  const [retryingRefundId, setRetryingRefundId] = useState(null);
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
   const [isDownloadingReceipt, setIsDownloadingReceipt] = useState(false);
 
-  const handleCancellationSuccess = () => {
+  const handleCancellationSuccess = (result) => {
+    const nextStatus = (result?.status || "CANCELLED").toUpperCase();
+    const cancelledSet = new Set(
+      Array.isArray(result?.cancelled_ticket_ids)
+        ? result.cancelled_ticket_ids.map((id) => String(id))
+        : []
+    );
+
     setBooking((prev) =>
       prev
         ? {
             ...prev,
-            Status: "CANCELLED",
-            status: "CANCELLED",
+            Status: nextStatus,
+            status: nextStatus,
+            ...(nextStatus === "CANCELLED" ? { online_url: "", OnlineURL: "" } : {}),
           }
         : null
     );
     setTickets((prev) =>
-      prev.map((t) => ({
-        ...t,
-        Status: "CANCELLED",
-        status: "CANCELLED",
-      }))
+      prev.map((t) => {
+        const tid = String(t.ID || t.id);
+        if (cancelledSet.size === 0 || cancelledSet.has(tid)) {
+          return { ...t, Status: "CANCELLED", status: "CANCELLED" };
+        }
+        return t;
+      })
     );
-    notify.success("Booking cancelled successfully.");
+    setCancelInitialTicketIds(null);
+    setReloadKey((k) => k + 1);
+    notify.success(
+      nextStatus === "PARTIALLY_CANCELLED"
+        ? "Selected ticket passes cancelled."
+        : "Booking cancelled successfully."
+    );
+  };
+
+  const handleRetryBookingRefund = async (refundId) => {
+    const targetBookingId = booking?.ID || booking?.id || bookingId;
+    if (!targetBookingId || !refundId || retryingRefundId) return;
+    setRetryingRefundId(refundId);
+    try {
+      await retryBookingRefund(targetBookingId, refundId);
+      notify.success("Refund processed successfully.");
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      notify.error(
+        err?.response?.data?.error ||
+          err?.response?.data?.message ||
+          err?.message ||
+          "Gateway refund retry failed. Please try again."
+      );
+    } finally {
+      setRetryingRefundId(null);
+    }
   };
 
   useEffect(() => {
@@ -311,11 +353,10 @@ export default function BookingDetailsPage() {
     ? formatFullDate(event.schedule.event_date)
     : bookedOnFullStr;
   const eventTimeStr = formatScheduleTime(event?.schedule);
-  const venueLocationStr = event?.venue
-    ? [event.venue.name, event.venue.address, event.venue.city].filter(Boolean).join(", ")
-    : event?.event_type === "ONLINE"
-    ? "Online Event"
+  const venueLocationStr = event
+    ? formatCustomerVenueLocation(event)
     : "Venue TBA";
+  const meetingAccess = resolveConfirmedMeetingAccess(booking, event, tickets);
   const organizerName = event?.organizer_name || event?.organizer?.name || "Event Organizer";
 
   // Items breakdown
@@ -456,6 +497,51 @@ export default function BookingDetailsPage() {
               </div>
             </section>
 
+            {/* Confirmed Online / Hybrid Meeting Access Card */}
+            {meetingAccess.canShow && (
+              <section className="rounded-xl border border-[#00685f]/30 bg-[#f0f9f8] p-5 sm:p-6 shadow-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-[#00685f]/10 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[#00685f]">
+                      {meetingAccess.eventType === "HYBRID"
+                        ? "Hybrid Event • Online Access"
+                        : "Online Stream Access"}
+                    </span>
+                    <h3 className="mt-2 font-display text-base sm:text-lg font-bold text-[#141b2b]">
+                      Join Live Session
+                    </h3>
+                    <p className="mt-1 text-xs sm:text-sm text-[#3d4947] break-all">
+                      {meetingAccess.onlineUrl}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (navigator.clipboard) {
+                          navigator.clipboard.writeText(meetingAccess.onlineUrl).then(() => {
+                            notify.success("Meeting link copied!");
+                          });
+                        }
+                      }}
+                      className="rounded-lg border border-[#00685f]/30 bg-white px-3.5 py-2 text-xs font-semibold text-[#00685f] hover:bg-[#e4f1f0] transition-colors cursor-pointer"
+                    >
+                      Copy Link
+                    </button>
+                    <a
+                      href={meetingAccess.onlineUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="rounded-lg bg-[#00685f] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:bg-[#00544c] transition-colors shadow-xs"
+                    >
+                      Join Meeting ↗
+                    </a>
+                  </div>
+                </div>
+              </section>
+            )}
+
             {/* Ticket Information Card */}
             <section className="rounded-xl border border-[#dfe5e3] bg-white p-5 sm:p-6 shadow-xs">
               <h3 className="font-display font-semibold text-base sm:text-lg text-ink">
@@ -522,15 +608,38 @@ export default function BookingDetailsPage() {
                   <div className="space-y-2">
                     {tickets.map((t, idx) => {
                       const itemSeat = t.Seat || t.seat || (assignedSeats[idx] || null);
+                      const tkId = t.ID || t.id;
+                      const tkStatus = String(t.Status || t.status || "VALID").toUpperCase();
+                      const canCancelPass =
+                        eligibility.eligible && tkStatus === "VALID";
                       return (
                         <div
-                          key={t.ID || t.id || idx}
-                          className="flex items-center justify-between p-3 rounded-lg bg-[#f9faff] border border-[#dfe5e3] text-xs sm:text-sm"
+                          key={tkId || idx}
+                          className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-[#f9faff] border border-[#dfe5e3] text-xs sm:text-sm"
                         >
-                          <div className="flex items-center gap-2.5">
-                            <span className="size-2 rounded-full bg-[#008378]" />
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`size-2 rounded-full ${
+                                tkStatus === "CANCELLED" || tkStatus === "REFUNDED"
+                                  ? "bg-red-500"
+                                  : tkStatus === "USED"
+                                  ? "bg-slate-400"
+                                  : "bg-[#008378]"
+                              }`}
+                            />
                             <span className="font-medium text-ink">
                               Ticket #{idx + 1} • {t.TicketCode || t.ticket_code || "EH-PASS"}
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                tkStatus === "CANCELLED" || tkStatus === "REFUNDED"
+                                  ? "bg-red-100 text-red-700"
+                                  : tkStatus === "USED"
+                                  ? "bg-slate-200 text-slate-700"
+                                  : "bg-[#e0efed] text-[#00685f]"
+                              }`}
+                            >
+                              {tkStatus}
                             </span>
                             {itemSeat && (
                               <span className="rounded bg-[#e0efed] px-2 py-0.5 text-[11px] font-semibold text-[#00685f]">
@@ -538,12 +647,26 @@ export default function BookingDetailsPage() {
                               </span>
                             )}
                           </div>
-                          <Link
-                            to={`/my-tickets/${t.ID || t.id}`}
-                            className="font-semibold text-[#00685f] hover:underline"
-                          >
-                            View Pass →
-                          </Link>
+                          <div className="flex items-center gap-3">
+                            {canCancelPass && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCancelInitialTicketIds([String(tkId)]);
+                                  setShowCancelModal(true);
+                                }}
+                                className="text-xs font-semibold text-rose-700 hover:underline cursor-pointer"
+                              >
+                                Cancel Pass
+                              </button>
+                            )}
+                            <Link
+                              to={`/my-tickets/${tkId}`}
+                              className="font-semibold text-[#00685f] hover:underline"
+                            >
+                              View Pass →
+                            </Link>
+                          </div>
                         </div>
                       );
                     })}
@@ -763,16 +886,23 @@ export default function BookingDetailsPage() {
               </div>
 
               {/* Actions / Status within Policy Card */}
-              {bookingStatus === "CONFIRMED" && (
+              {(bookingStatus === "CONFIRMED" || bookingStatus === "PARTIALLY_CANCELLED") && (
                 <div className="mt-5 border-t border-[#dfe5e3] pt-4">
                   {eligibility.eligible ? (
                     <div>
                       <button
                         type="button"
-                        onClick={() => setShowCancelModal(true)}
+                        onClick={() => {
+                          setCancelInitialTicketIds(null);
+                          setShowCancelModal(true);
+                        }}
                         className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-rose-200 bg-rose-50/70 py-2.5 px-4 text-xs sm:text-sm font-semibold text-rose-700 hover:bg-rose-100 hover:border-rose-300 transition-colors cursor-pointer shadow-xs"
                       >
-                        <span>Cancel Booking</span>
+                        <span>
+                          {bookingStatus === "PARTIALLY_CANCELLED"
+                            ? "Cancel Remaining Passes"
+                            : "Cancel Booking"}
+                        </span>
                       </button>
                       <p className="mt-2 text-[11px] text-[#565e74] text-center">
                         Eligible refund: ₹{eligibility.expectedRefund.toLocaleString("en-IN")}
@@ -799,6 +929,59 @@ export default function BookingDetailsPage() {
                   </span>
                 </div>
               )}
+
+              {/* Refund Transactions Status & Retry Panel */}
+              {Array.isArray(booking.refunds) && booking.refunds.length > 0 && (
+                <div className="mt-5 border-t border-[#dfe5e3] pt-4 space-y-2.5">
+                  <span className="text-xs font-semibold text-[#565e74] uppercase tracking-wider block">
+                    Refund Activity ({booking.refunds.length})
+                  </span>
+                  {booking.refunds.map((ref) => {
+                    const refId = ref.id || ref.ID;
+                    const refStatus = String(ref.status || ref.Status || "PENDING").toUpperCase();
+                    const refAmount = Number(ref.amount ?? ref.Amount ?? 0);
+                    const gatewayRef = ref.gateway_refund_id || ref.GatewayRefundID || "";
+                    return (
+                      <div
+                        key={refId}
+                        className="rounded-lg border border-slate-200 bg-[#f8fafc] p-3 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between">
+                          <strong className="text-slate-900">
+                            ₹{refAmount.toLocaleString("en-IN")}
+                          </strong>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                              refStatus === "SUCCESS"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : refStatus === "FAILED"
+                                ? "bg-red-100 text-red-700"
+                                : "bg-amber-100 text-amber-800"
+                            }`}
+                          >
+                            {refStatus}
+                          </span>
+                        </div>
+                        {gatewayRef && (
+                          <p className="font-mono text-[11px] text-slate-600 truncate">
+                            Ref: {gatewayRef}
+                          </p>
+                        )}
+                        {refStatus === "FAILED" && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryBookingRefund(refId)}
+                            disabled={retryingRefundId === refId}
+                            className="mt-1 w-full rounded-md bg-[#ba1a1a] hover:bg-[#93000a] py-1.5 px-3 text-[11px] font-semibold text-white transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {retryingRefundId === refId ? "Retrying..." : "Retry Failed Refund"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           </div>
         </div>
@@ -809,7 +992,13 @@ export default function BookingDetailsPage() {
         <CancelBookingModal
           booking={booking}
           event={event}
-          onClose={() => setShowCancelModal(false)}
+          tickets={tickets}
+          initialTicketIds={cancelInitialTicketIds}
+          onClose={() => {
+            setShowCancelModal(false);
+            setCancelInitialTicketIds(null);
+          }}
+          onBookingStateChanged={() => setReloadKey((k) => k + 1)}
           onSuccess={handleCancellationSuccess}
         />
       )}

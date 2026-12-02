@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	"github.com/adhithyan443/EventHub/backend/internal/service/storage"
@@ -2448,6 +2449,27 @@ func bannerExtension(contentType string) string {
 	}
 }
 
+const maxEventRulesLength = 1000
+
+func validateEventRules(rules string) error {
+	trimmed := strings.TrimSpace(rules)
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%w: invalid event rules", ErrInvalidEventInput)
+	}
+	if utf8.RuneCountInString(trimmed) > maxEventRulesLength {
+		return fmt.Errorf("%w: event rules cannot exceed %d characters", ErrInvalidEventInput, maxEventRulesLength)
+	}
+	return nil
+}
+
+func validateAttendeeInformation(attendeeInfo string) error {
+	trimmed := strings.TrimSpace(attendeeInfo)
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%w: invalid attendee information", ErrInvalidEventInput)
+	}
+	return nil
+}
+
 func validateCreateEventInput(input CreateEventInput) error {
 	if input.UserID == uuid.Nil {
 		return ErrInvalidEventInput
@@ -2479,6 +2501,14 @@ func validateCreateEventInput(input CreateEventInput) error {
 
 	if input.AgeRestriction < 0 {
 		return ErrInvalidEventInput
+	}
+
+	if err := validateEventRules(input.Rules); err != nil {
+		return err
+	}
+
+	if err := validateAttendeeInformation(input.AttendeeInformation); err != nil {
+		return err
 	}
 
 	if err := validateEventType(input); err != nil {
@@ -2802,6 +2832,14 @@ func validateUpdateEventInput(input UpdateEventInput) error {
 
 	if input.AgeRestriction < 0 {
 		return ErrInvalidEventInput
+	}
+
+	if err := validateEventRules(input.Rules); err != nil {
+		return err
+	}
+
+	if err := validateAttendeeInformation(input.AttendeeInformation); err != nil {
+		return err
 	}
 
 	if err := validateUpdateEventType(input); err != nil {
@@ -3229,7 +3267,7 @@ func (u *EventUsecase) PublishEvent(
 					"error", err,
 				)
 
-				return ErrEventNotPublishable
+				return fmt.Errorf("%w: invalid cancellation settings", ErrEventNotPublishable)
 			}
 
 			// 13. Ticket / seat inventory.
@@ -3620,7 +3658,9 @@ func (u *EventUsecase) GetPublicEventDetails(
 				minPrice = decimal.Zero
 			}
 
-			publicLifecycle, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, u.now(), u.appLoc())
+			now := u.now()
+			loc := u.appLoc()
+			publicLifecycle, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, now, loc)
 			if lcErr != nil {
 				if u.logger != nil {
 					u.logger.WarnContext(ctx, "public_event_invalid_schedule_rejected",
@@ -3630,6 +3670,7 @@ func (u *EventUsecase) GetPublicEventDetails(
 				}
 				return domain.ErrEventNotPublic
 			}
+			salesStatus := domain.ResolveEventSalesStatus(publicLifecycle, setting, now, loc)
 
 			output = domain.PublicEventDetails{
 				ID:                  event.ID,
@@ -3639,7 +3680,8 @@ func (u *EventUsecase) GetPublicEventDetails(
 				CategoryID:          event.CategoryID,
 				CategoryName:        category.Name,
 				EventType:           event.EventType,
-				OnlineURL:           event.OnlineURL,
+				// Never expose private streaming/meeting URLs publicly prior to booking confirmation.
+				OnlineURL:           "",
 				Language:            event.Language,
 				AgeRestriction:      event.AgeRestriction,
 				Highlights:          event.Highlights,
@@ -3647,6 +3689,7 @@ func (u *EventUsecase) GetPublicEventDetails(
 				AttendeeInformation: event.AttendeeInformation,
 				Status:              event.Status,
 				LifecycleStatus:     publicLifecycle,
+				SalesStatus:         salesStatus,
 				Visibility:          event.Visibility,
 				CreatedAt:           event.CreatedAt,
 				Schedule: domain.PublicEventDetailsSchedule{

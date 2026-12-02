@@ -21,6 +21,8 @@ var (
 	ErrTicketAlreadyUsed          = errors.New("booking tickets have already been used and cannot be cancelled")
 	ErrTicketAlreadyCancelled     = errors.New("one or more tickets are already cancelled")
 	ErrNoValidTicketsToCancel     = errors.New("no valid tickets to cancel")
+	ErrMeetingAccessDenied        = errors.New("meeting access is only available for active confirmed bookings")
+	ErrMeetingAccessUnavailable   = errors.New("online meeting link is not available for this event")
 )
 
 const (
@@ -73,6 +75,16 @@ type BookingWithItems struct {
 	Booking
 	Items     []BookingItem `json:"items"`
 	QRPayload string        `json:"qr_payload,omitempty"`
+	EventType string        `json:"event_type,omitempty"`
+	OnlineURL string        `json:"online_url,omitempty"`
+	Refunds   []Refund      `json:"refunds,omitempty"`
+}
+
+type BookingMeetingAccess struct {
+	BookingID uuid.UUID `json:"booking_id"`
+	EventID   uuid.UUID `json:"event_id"`
+	EventType string    `json:"event_type"`
+	OnlineURL string    `json:"online_url"`
 }
 
 type CustomerBookingFilter struct {

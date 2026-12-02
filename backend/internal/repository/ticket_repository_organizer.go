@@ -85,6 +85,75 @@ func (r *ticketRepository) buildOrganizerAttendeeBaseQuery(
 	return query
 }
 
+const organizerAttendeeSelectClause = `
+	t.id AS ticket_id,
+	t.ticket_code,
+	b.id AS booking_id,
+	b.booking_number,
+	u.id AS user_id,
+	COALESCE(u.full_name, '') AS user_name,
+	COALESCE(u.email, '') AS user_email,
+	e.id AS event_id,
+	COALESCE(e.title, '') AS event_title,
+	COALESCE(e.event_type, '') AS event_type,
+	COALESCE(e.banner_url, '') AS banner_url,
+	COALESCE(v.name, '') AS venue_name,
+	COALESCE(tt.name, 'Admission') AS ticket_type_name,
+	t.admission_number,
+	COALESCE(
+		CASE
+			WHEN ss.name IS NOT NULL AND ss.name != '' THEN ss.name || ' • Row ' || sr.row_name || ', Seat ' || CAST(s.seat_number AS text)
+			ELSE 'Row ' || sr.row_name || ', Seat ' || CAST(s.seat_number AS text)
+		END, ''
+	) AS seat_label,
+	t.price,
+	t.status,
+	t.issued_at,
+	t.used_at
+`
+
+func (r *ticketRepository) buildOrganizerAttendeeDetailQuery(
+	ctx context.Context,
+	filter domain.OrganizerAttendeeFilter,
+) *gorm.DB {
+	return r.buildOrganizerAttendeeBaseQuery(ctx, filter).
+		Joins("LEFT JOIN venues AS v ON v.id = e.venue_id").
+		Joins("LEFT JOIN ticket_types AS tt ON tt.id = t.ticket_type_id").
+		Joins("LEFT JOIN seats AS s ON s.id = t.seat_id").
+		Joins("LEFT JOIN seat_rows AS sr ON sr.id = s.row_id").
+		Joins("LEFT JOIN seat_sections AS ss ON ss.id = sr.section_id").
+		Select(organizerAttendeeSelectClause).
+		Order("t.issued_at DESC, t.id DESC")
+}
+
+func mapOrganizerAttendeeRow(row organizerAttendeeRow) domain.OrganizerAttendeeListItem {
+	return domain.OrganizerAttendeeListItem{
+		TicketID:      row.TicketID,
+		TicketCode:    row.TicketCode,
+		BookingID:     row.BookingID,
+		BookingNumber: row.BookingNumber,
+		Customer: domain.OrganizerCustomerSummary{
+			ID:       row.UserID,
+			FullName: row.UserName,
+			Email:    row.UserEmail,
+		},
+		Event: domain.OrganizerEventSummary{
+			ID:        row.EventID,
+			Title:     row.EventTitle,
+			EventType: row.EventType,
+			BannerURL: row.BannerURL,
+			VenueName: row.VenueName,
+		},
+		TicketTypeName:  row.TicketTypeName,
+		AdmissionNumber: row.AdmissionNumber,
+		SeatLabel:       row.SeatLabel,
+		Price:           row.Price,
+		Status:          row.Status,
+		IssuedAt:        row.IssuedAt,
+		UsedAt:          row.UsedAt,
+	}
+}
+
 // FindOrganizerAttendees returns a paginated list of attendee passes for an organizer's events.
 func (r *ticketRepository) FindOrganizerAttendees(
 	ctx context.Context,
@@ -132,42 +201,8 @@ func (r *ticketRepository) FindOrganizerAttendees(
 		}, nil
 	}
 
-	selectClause := `
-		t.id AS ticket_id,
-		t.ticket_code,
-		b.id AS booking_id,
-		b.booking_number,
-		u.id AS user_id,
-		COALESCE(u.full_name, '') AS user_name,
-		COALESCE(u.email, '') AS user_email,
-		e.id AS event_id,
-		COALESCE(e.title, '') AS event_title,
-		COALESCE(e.event_type, '') AS event_type,
-		COALESCE(e.banner_url, '') AS banner_url,
-		COALESCE(v.name, '') AS venue_name,
-		COALESCE(tt.name, 'Admission') AS ticket_type_name,
-		t.admission_number,
-		COALESCE(
-			CASE 
-				WHEN ss.name IS NOT NULL AND ss.name != '' THEN ss.name || ' • Row ' || sr.row_name || ', Seat ' || CAST(s.seat_number AS text)
-				ELSE 'Row ' || sr.row_name || ', Seat ' || CAST(s.seat_number AS text)
-			END, ''
-		) AS seat_label,
-		t.price,
-		t.status,
-		t.issued_at,
-		t.used_at
-	`
-
 	var rows []organizerAttendeeRow
-	err := r.buildOrganizerAttendeeBaseQuery(ctx, filter).
-		Joins("LEFT JOIN venues AS v ON v.id = e.venue_id").
-		Joins("LEFT JOIN ticket_types AS tt ON tt.id = t.ticket_type_id").
-		Joins("LEFT JOIN seats AS s ON s.id = t.seat_id").
-		Joins("LEFT JOIN seat_rows AS sr ON sr.id = s.row_id").
-		Joins("LEFT JOIN seat_sections AS ss ON ss.id = sr.section_id").
-		Select(selectClause).
-		Order("t.issued_at DESC, t.id DESC").
+	err := r.buildOrganizerAttendeeDetailQuery(ctx, filter).
 		Limit(limit).
 		Offset(offset).
 		Scan(&rows).Error
@@ -182,31 +217,7 @@ func (r *ticketRepository) FindOrganizerAttendees(
 
 	attendees := make([]domain.OrganizerAttendeeListItem, len(rows))
 	for i, row := range rows {
-		attendees[i] = domain.OrganizerAttendeeListItem{
-			TicketID:      row.TicketID,
-			TicketCode:    row.TicketCode,
-			BookingID:     row.BookingID,
-			BookingNumber: row.BookingNumber,
-			Customer: domain.OrganizerCustomerSummary{
-				ID:       row.UserID,
-				FullName: row.UserName,
-				Email:    row.UserEmail,
-			},
-			Event: domain.OrganizerEventSummary{
-				ID:        row.EventID,
-				Title:     row.EventTitle,
-				EventType: row.EventType,
-				BannerURL: row.BannerURL,
-				VenueName: row.VenueName,
-			},
-			TicketTypeName:  row.TicketTypeName,
-			AdmissionNumber: row.AdmissionNumber,
-			SeatLabel:       row.SeatLabel,
-			Price:           row.Price,
-			Status:          row.Status,
-			IssuedAt:        row.IssuedAt,
-			UsedAt:          row.UsedAt,
-		}
+		attendees[i] = mapOrganizerAttendeeRow(row)
 	}
 
 	return &domain.OrganizerAttendeeListResult{
@@ -216,6 +227,54 @@ func (r *ticketRepository) FindOrganizerAttendees(
 		Limit:        limit,
 		TotalPages:   totalPages,
 	}, nil
+}
+
+// StreamOrganizerAttendees streams all matching attendee passes for export without imposing pagination caps.
+func (r *ticketRepository) StreamOrganizerAttendees(
+	ctx context.Context,
+	filter domain.OrganizerAttendeeFilter,
+	fn func(domain.OrganizerAttendeeListItem) error,
+) error {
+	if filter.OrganizerID == uuid.Nil {
+		return domain.ErrOrganizerNotFound
+	}
+	if fn == nil {
+		return nil
+	}
+
+	rows, err := r.buildOrganizerAttendeeDetailQuery(ctx, filter).Rows()
+	if err != nil {
+		r.logger.ErrorContext(ctx, "failed to open organizer attendee export stream",
+			slog.String("organizer_id", filter.OrganizerID.String()),
+			slog.Any("error", err),
+		)
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row organizerAttendeeRow
+		if err := r.db.ScanRows(rows, &row); err != nil {
+			r.logger.ErrorContext(ctx, "failed to scan streamed organizer attendee row",
+				slog.String("organizer_id", filter.OrganizerID.String()),
+				slog.Any("error", err),
+			)
+			return err
+		}
+		if err := fn(mapOrganizerAttendeeRow(row)); err != nil {
+			return err
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		r.logger.ErrorContext(ctx, "organizer attendee export stream iteration failed",
+			slog.String("organizer_id", filter.OrganizerID.String()),
+			slog.Any("error", err),
+		)
+		return err
+	}
+
+	return nil
 }
 
 // GetOrganizerAttendeeStats aggregates admission counts and calculates gate check-in rates.

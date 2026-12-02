@@ -9,6 +9,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	appErrors "github.com/adhithyan443/EventHub/backend/internal/errors"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/settlement"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -26,13 +27,10 @@ func NewOrganizerSettlementHandler(
 	settlementUsecase domain.SettlementUsecase,
 	logger *slog.Logger,
 ) *OrganizerSettlementHandler {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &OrganizerSettlementHandler{
 		balanceUsecase:    balanceUsecase,
 		settlementUsecase: settlementUsecase,
-		logger:            logger,
+		logger:            appLogger.WithContextRequestID(logger),
 	}
 }
 
@@ -56,24 +54,22 @@ func (h *OrganizerSettlementHandler) GetBalance(ctx *gin.Context) {
 		return
 	}
 
-	requestID := ctx.GetString("request_id")
-	if requestID == "" {
-		requestID = ctx.GetHeader("X-Request-ID")
-	}
+	reqCtx := contextWithRequestID(ctx)
+	requestID := getRequestID(ctx)
 
-	h.logger.InfoContext(ctx.Request.Context(), "organizer_settlement_balance_requested",
+	h.logger.InfoContext(reqCtx, "organizer_settlement_balance_requested",
 		slog.String("request_id", requestID),
 		slog.String("user_id", userID.String()),
 	)
 
-	projection, err := h.balanceUsecase.GetOrganizerBalanceProjection(ctx.Request.Context(), userID)
+	projection, err := h.balanceUsecase.GetOrganizerBalanceProjection(reqCtx, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, settlement.ErrUnauthorizedOrganizer),
 			errors.Is(err, settlement.ErrInvalidUserID):
 			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "get_organizer_settlement_balance_failed",
+			h.logger.ErrorContext(reqCtx, "get_organizer_settlement_balance_failed",
 				slog.String("request_id", requestID),
 				slog.String("user_id", userID.String()),
 				slog.Any("error", err),
@@ -113,7 +109,8 @@ func (h *OrganizerSettlementHandler) RequestSettlement(ctx *gin.Context) {
 		return
 	}
 
-	settlementRecord, err := h.settlementUsecase.RequestSettlement(ctx.Request.Context(), userID, payload.Amount, payload.EventID)
+	reqCtx := contextWithRequestID(ctx)
+	settlementRecord, err := h.settlementUsecase.RequestSettlement(reqCtx, userID, payload.Amount, payload.EventID)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrInvalidSettlementAmount):
@@ -127,7 +124,7 @@ func (h *OrganizerSettlementHandler) RequestSettlement(ctx *gin.Context) {
 		case errors.Is(err, settlement.ErrUnauthorizedOrganizer):
 			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "request_settlement_failed",
+			h.logger.ErrorContext(reqCtx, "request_settlement_failed",
 				slog.String("user_id", userID.String()),
 				slog.Any("error", err),
 			)
@@ -170,13 +167,14 @@ func (h *OrganizerSettlementHandler) ListSettlements(ctx *gin.Context) {
 		status = &st
 	}
 
-	result, err := h.settlementUsecase.ListOrganizerSettlements(ctx.Request.Context(), userID, page, limit, status)
+	reqCtx := contextWithRequestID(ctx)
+	result, err := h.settlementUsecase.ListOrganizerSettlements(reqCtx, userID, page, limit, status)
 	if err != nil {
 		switch {
 		case errors.Is(err, settlement.ErrUnauthorizedOrganizer):
 			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "list_organizer_settlements_failed",
+			h.logger.ErrorContext(reqCtx, "list_organizer_settlements_failed",
 				slog.String("user_id", userID.String()),
 				slog.Any("error", err),
 			)
@@ -206,7 +204,8 @@ func (h *OrganizerSettlementHandler) GetSettlement(ctx *gin.Context) {
 		return
 	}
 
-	record, err := h.settlementUsecase.GetOrganizerSettlement(ctx.Request.Context(), userID, settlementID)
+	reqCtx := contextWithRequestID(ctx)
+	record, err := h.settlementUsecase.GetOrganizerSettlement(reqCtx, userID, settlementID)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrSettlementNotFound):
@@ -214,7 +213,7 @@ func (h *OrganizerSettlementHandler) GetSettlement(ctx *gin.Context) {
 		case errors.Is(err, settlement.ErrUnauthorizedOrganizer):
 			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "get_organizer_settlement_failed",
+			h.logger.ErrorContext(reqCtx, "get_organizer_settlement_failed",
 				slog.String("settlement_id", settlementID.String()),
 				slog.String("user_id", userID.String()),
 				slog.Any("error", err),

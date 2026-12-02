@@ -51,5 +51,5 @@ func New(filePath string) (*slog.Logger, func() error, error) {
 		return file.Close()
 	}
 
-	return slog.New(handler), cleanup, nil
+	return WithContextRequestID(slog.New(handler)), cleanup, nil
 }

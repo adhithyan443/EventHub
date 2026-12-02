@@ -69,6 +69,9 @@ func (m *mockEventDetailsTxRepos) SeatRowRepository() domain.SeatRowRepository  
 func (m *mockEventDetailsTxRepos) SeatRepository() domain.SeatRepository             { return m.seatRepo }
 func (m *mockEventDetailsTxRepos) TicketTypeRepository() domain.TicketTypeRepository { return m.ticketTypeRepo }
 func (m *mockEventDetailsTxRepos) BookingRepository() domain.BookingRepository       { return m.bookingRepo }
+func (m *mockEventDetailsTxRepos) OrganizerProfileRepository() domain.OrganizerProfileRepository {
+	return nil
+}
 
 type stubOrganizerRepo struct {
 	domain.OrganizerRepository
@@ -77,6 +80,9 @@ type stubOrganizerRepo struct {
 }
 
 func (s *stubOrganizerRepo) FindByUserID(userID uuid.UUID) (*domain.Organizer, error) {
+	return s.org, s.err
+}
+func (s *stubOrganizerRepo) FindByID(id uuid.UUID) (*domain.Organizer, error) {
 	return s.org, s.err
 }
 

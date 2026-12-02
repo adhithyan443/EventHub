@@ -70,7 +70,9 @@ func (h *CheckoutHandler) CreateCheckout(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrInvalidReservationRequest):
-			c.Error(appErrors.NewValidationError("invalid or expired reservation"))
+			c.Error(appErrors.NewValidationError(
+				lifecycleValidationMessage(err, "invalid or expired reservation"),
+			))
 
 		case errors.Is(err, domain.ErrEventNotPublic):
 			c.Error(appErrors.NewForbiddenError("event is not publicly available"))
@@ -111,4 +113,20 @@ func (h *CheckoutHandler) CreateCheckout(c *gin.Context) {
 			"checkout": result,
 		},
 	})
+}
+
+func lifecycleValidationMessage(err error, fallback string) string {
+	switch {
+	case errors.Is(err, domain.ErrEventCompleted):
+		return "event has already completed and is no longer accepting bookings"
+	case errors.Is(err, domain.ErrMissingEventSchedule),
+		errors.Is(err, domain.ErrInvalidEventSchedule):
+		return "event schedule is unavailable for booking"
+	case errors.Is(err, domain.ErrEventSalesNotStarted):
+		return "ticket sales for this event have not started yet"
+	case errors.Is(err, domain.ErrEventSalesClosed):
+		return "ticket sales for this event have closed"
+	default:
+		return fallback
+	}
 }

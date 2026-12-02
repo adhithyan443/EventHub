@@ -2,15 +2,19 @@ package handler
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/delivery/http/middleware"
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	appErrors "github.com/adhithyan443/EventHub/backend/internal/errors"
+	"github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/booking"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -22,6 +26,7 @@ type OrganizerBookingService interface {
 	GetBookingStats(ctx context.Context, userID uuid.UUID, filter domain.OrganizerBookingFilter) (*domain.OrganizerBookingStats, error)
 	GetBookingDetail(ctx context.Context, userID uuid.UUID, bookingID uuid.UUID) (*domain.OrganizerBookingDetail, error)
 	ListAttendees(ctx context.Context, userID uuid.UUID, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeListResult, error)
+	StreamAttendees(ctx context.Context, userID uuid.UUID, filter domain.OrganizerAttendeeFilter, fn func(domain.OrganizerAttendeeListItem) error) error
 	GetAttendeeStats(ctx context.Context, userID uuid.UUID, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeStats, error)
 }
 
@@ -59,7 +64,7 @@ func getRequestID(ctx *gin.Context) string {
 func contextWithRequestID(ctx *gin.Context) context.Context {
 	reqID := getRequestID(ctx)
 	reqCtx := ctx.Request.Context()
-	return booking.WithRequestID(reqCtx, reqID)
+	return logger.WithRequestID(reqCtx, reqID)
 }
 
 func (h *OrganizerBookingHandler) mapUsecaseError(ctx *gin.Context, op string, err error) {
@@ -403,4 +408,206 @@ func (h *OrganizerBookingHandler) GetAttendeeStats(ctx *gin.Context) {
 		"success": true,
 		"data":    stats,
 	})
+}
+
+var attendeeCSVHeaders = []string{
+	"Ticket Code",
+	"Booking Ref",
+	"Attendee Name",
+	"Attendee Email",
+	"Event Title",
+	"Event Format",
+	"Ticket Type",
+	"Seat / Admission",
+	"Check-In Status",
+	"Checked-In At",
+	"Issued At",
+	"Price (INR)",
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection for untrusted strings.
+func sanitizeCSVCell(value string) string {
+	trimmedLeft := strings.TrimLeft(value, " ")
+	if value == "" {
+		return ""
+	}
+	check := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		switch s[0] {
+		case '=', '+', '-', '@', '\t', '\r':
+			return true
+		default:
+			return false
+		}
+	}
+	if check(value) || check(trimmedLeft) {
+		return "'" + value
+	}
+	return value
+}
+
+func formatAttendeeCSVStatus(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case domain.TicketStatusUsed:
+		return "Checked In"
+	case domain.TicketStatusValid:
+		return "Not Checked In"
+	case domain.TicketStatusCancelled:
+		return "Cancelled"
+	default:
+		return strings.TrimSpace(status)
+	}
+}
+
+func buildAttendeeExportFilename(filter domain.OrganizerAttendeeFilter) string {
+	dateStamp := time.Now().UTC().Format("20060102")
+	if filter.EventID != nil && *filter.EventID != uuid.Nil {
+		shortID := strings.ReplaceAll(filter.EventID.String(), "-", "")
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		return fmt.Sprintf("attendees-event-%s-%s.csv", shortID, dateStamp)
+	}
+	return fmt.Sprintf("attendees-%s.csv", dateStamp)
+}
+
+// ExportAttendees handles GET /api/v1/organizers/attendees/export and streams CSV data safely.
+func (h *OrganizerBookingHandler) ExportAttendees(ctx *gin.Context) {
+	userID, err := getAuthenticatedUserID(ctx)
+	if err != nil {
+		ctx.Error(err)
+		return
+	}
+
+	filter, err := h.parseAttendeeFilter(ctx)
+	if err != nil {
+		ctx.Error(err)
+		return
+	}
+
+	reqCtx := contextWithRequestID(ctx)
+	filename := buildAttendeeExportFilename(filter)
+
+	headersWritten := false
+	var csvWriter *csv.Writer
+	var rowCount int
+
+	initCSVResponse := func() error {
+		if headersWritten {
+			return nil
+		}
+		ctx.Header("Content-Type", "text/csv; charset=utf-8")
+		ctx.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+		ctx.Header("Cache-Control", "private, no-store")
+		ctx.Status(http.StatusOK)
+
+		// UTF-8 BOM ensures Excel opens Unicode attendee/event names accurately.
+		if _, wErr := ctx.Writer.Write([]byte("\xEF\xBB\xBF")); wErr != nil {
+			return wErr
+		}
+		csvWriter = csv.NewWriter(ctx.Writer)
+		if wErr := csvWriter.Write(attendeeCSVHeaders); wErr != nil {
+			return wErr
+		}
+		headersWritten = true
+		return nil
+	}
+
+	err = h.usecase.StreamAttendees(reqCtx, userID, filter, func(item domain.OrganizerAttendeeListItem) error {
+		if wErr := initCSVResponse(); wErr != nil {
+			return wErr
+		}
+
+		seatOrAdmission := item.SeatLabel
+		if strings.TrimSpace(seatOrAdmission) == "" {
+			if item.AdmissionNumber > 0 {
+				seatOrAdmission = fmt.Sprintf("Admission #%d", item.AdmissionNumber)
+			} else {
+				seatOrAdmission = "-"
+			}
+		}
+
+		checkedInAt := ""
+		if item.UsedAt != nil && !item.UsedAt.IsZero() {
+			checkedInAt = item.UsedAt.UTC().Format("2006-01-02 15:04:05 UTC")
+		}
+
+		issuedAt := ""
+		if !item.IssuedAt.IsZero() {
+			issuedAt = item.IssuedAt.UTC().Format("2006-01-02 15:04:05 UTC")
+		}
+
+		record := []string{
+			sanitizeCSVCell(item.TicketCode),
+			sanitizeCSVCell(item.BookingNumber),
+			sanitizeCSVCell(item.Customer.FullName),
+			sanitizeCSVCell(item.Customer.Email),
+			sanitizeCSVCell(item.Event.Title),
+			sanitizeCSVCell(item.Event.EventType),
+			sanitizeCSVCell(item.TicketTypeName),
+			sanitizeCSVCell(seatOrAdmission),
+			sanitizeCSVCell(formatAttendeeCSVStatus(item.Status)),
+			sanitizeCSVCell(checkedInAt),
+			sanitizeCSVCell(issuedAt),
+			item.Price.StringFixed(2),
+		}
+		if wErr := csvWriter.Write(record); wErr != nil {
+			return wErr
+		}
+		rowCount++
+		if rowCount%50 == 0 {
+			csvWriter.Flush()
+			if fErr := csvWriter.Error(); fErr != nil {
+				return fErr
+			}
+		}
+		return nil
+	})
+
+	if err != nil {
+		if !headersWritten {
+			h.mapUsecaseError(ctx, "export_organizer_attendees", err)
+			return
+		}
+		h.logger.ErrorContext(reqCtx, "organizer_attendees_csv_stream_interrupted",
+			slog.String("request_id", getRequestID(ctx)),
+			slog.String("user_id", userID.String()),
+			slog.Int("exported_rows", rowCount),
+			slog.Any("error", err),
+		)
+		return
+	}
+
+	if !headersWritten {
+		if wErr := initCSVResponse(); wErr != nil {
+			h.logger.ErrorContext(reqCtx, "organizer_attendees_csv_header_write_failed",
+				slog.String("request_id", getRequestID(ctx)),
+				slog.String("user_id", userID.String()),
+				slog.Any("error", wErr),
+			)
+			return
+		}
+	}
+
+	csvWriter.Flush()
+	if fErr := csvWriter.Error(); fErr != nil {
+		h.logger.ErrorContext(reqCtx, "organizer_attendees_csv_flush_failed",
+			slog.String("request_id", getRequestID(ctx)),
+			slog.String("user_id", userID.String()),
+			slog.Int("exported_rows", rowCount),
+			slog.Any("error", fErr),
+		)
+		return
+	}
+
+	h.logger.InfoContext(reqCtx, "organizer_attendees_csv_exported",
+		slog.String("request_id", getRequestID(ctx)),
+		slog.String("user_id", userID.String()),
+		slog.Bool("has_event_id", filter.EventID != nil),
+		slog.String("check_in_status", filter.CheckInStatus),
+		slog.Bool("has_search", filter.Search != ""),
+		slog.Int("exported_rows", rowCount),
+	)
 }

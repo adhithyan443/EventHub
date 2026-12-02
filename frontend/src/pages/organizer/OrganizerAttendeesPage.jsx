@@ -1,11 +1,14 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
 import { formatDateTime } from "../../utils/formatters";
 import notify from "../../utils/toast";
 import {
   getOrganizerAttendees,
   getOrganizerAttendeeStats,
+  exportOrganizerAttendeesCsv,
 } from "../../api/organizerBookingApi";
 import { getOrganizerEvents } from "../../api/organizerApi";
+import { resolveAttendeeEventIdFromSearchParams } from "../../utils/attendeeNavigation";
 
 // Ticket / Check-in Status Styling Maps
 const attendeeStatusBadgeStyles = {
@@ -42,10 +45,16 @@ const INITIAL_STATS = {
 };
 
 export default function OrganizerAttendeesPage() {
-  // Filters State
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlEventState = useMemo(
+    () => resolveAttendeeEventIdFromSearchParams(searchParams),
+    [searchParams]
+  );
+
+  // Filters State — derive selectedEventId directly from URL query string
+  const selectedEventId = urlEventState.eventId;
   const [searchTerm, setSearchTerm] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [selectedEventId, setSelectedEventId] = useState("ALL");
   const [selectedStatus, setSelectedStatus] = useState("ALL");
 
   // Pagination State
@@ -62,6 +71,7 @@ export default function OrganizerAttendeesPage() {
   // UI Interactive States
   const [loading, setLoading] = useState(true);
   const [loadingEvents, setLoadingEventsList] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState(null);
   const [copiedCode, setCopiedCode] = useState(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -219,21 +229,80 @@ export default function OrganizerAttendeesPage() {
     }
   };
 
+  const updateEventQueryParam = (nextEventId) => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (!nextEventId || nextEventId === "ALL") {
+      nextParams.delete("event_id");
+    } else {
+      nextParams.set("event_id", nextEventId);
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const handleEventChange = (nextEventId) => {
+    setCurrentPage(1);
+    updateEventQueryParam(nextEventId);
+  };
+
   const handleResetFilters = () => {
     setSearchTerm("");
     setDebouncedSearch("");
-    setSelectedEventId("ALL");
     setSelectedStatus("ALL");
     setCurrentPage(1);
+    updateEventQueryParam("ALL");
     notify.info("Filters cleared");
+  };
+
+  const handleExportCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    try {
+      const { filename } = await exportOrganizerAttendeesCsv({
+        event_id: selectedEventId !== "ALL" ? selectedEventId : "",
+        check_in_status: selectedStatus !== "ALL" ? selectedStatus : "",
+        search: debouncedSearch,
+      });
+      notify.success(`Attendees CSV downloaded (${filename})`);
+    } catch (err) {
+      notify.error(
+        err?.response?.data?.message ||
+          err?.message ||
+          "Failed to export attendees CSV."
+      );
+    } finally {
+      setExportingCsv(false);
+    }
   };
 
   const hasActiveFilters = Boolean(
     searchTerm.trim() || selectedEventId !== "ALL" || selectedStatus !== "ALL"
   );
 
+  const hasMissingSelectedEventOption =
+    selectedEventId !== "ALL" &&
+    !organizerEvents.some((ev) => String(ev.id) === String(selectedEventId));
+
+  const fallbackSelectedEventTitle =
+    attendees[0]?.event?.title || `Selected Event (${selectedEventId.slice(0, 8)}...)`;
+
   return (
     <div className="space-y-6">
+      {urlEventState.isInvalidParam && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs sm:text-sm text-amber-900">
+          <span>
+            The requested <code className="font-mono font-semibold">event_id</code> parameter (
+            <code className="font-mono">{urlEventState.rawEventId}</code>) is invalid. Showing all events instead.
+          </span>
+          <button
+            type="button"
+            onClick={() => updateEventQueryParam("ALL")}
+            className="self-start sm:self-auto px-3 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 font-semibold text-amber-900 transition-colors cursor-pointer"
+          >
+            Clear Invalid Parameter
+          </button>
+        </div>
+      )}
+
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
@@ -250,8 +319,20 @@ export default function OrganizerAttendeesPage() {
           </p>
         </div>
 
-        {/* Global summary badge and refresh trigger */}
-        <div className="flex items-center gap-3">
+        {/* Global summary badge, CSV export, and refresh trigger */}
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={exportingCsv}
+            className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            <svg className="w-3.5 h-3.5 text-[#00685F]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+            <span>{exportingCsv ? "Exporting..." : "Download CSV"}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setRefreshKey((k) => k + 1)}
@@ -382,16 +463,18 @@ export default function OrganizerAttendeesPage() {
           <div className="md:col-span-4">
             <select
               value={selectedEventId}
-              onChange={(e) => {
-                setSelectedEventId(e.target.value);
-                setCurrentPage(1);
-              }}
+              onChange={(e) => handleEventChange(e.target.value)}
               disabled={loadingEvents}
               className="w-full px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00685F] focus:border-transparent transition-all text-slate-700 font-medium disabled:opacity-60"
             >
               <option value="ALL">
                 {loadingEvents ? "Loading events..." : "All Events"}
               </option>
+              {hasMissingSelectedEventOption && (
+                <option value={selectedEventId}>
+                  {fallbackSelectedEventTitle}
+                </option>
+              )}
               {organizerEvents.map((ev) => {
                 const eventId = ev.id || ev.ID || ev.event_id || "";
                 const eventTitle =
@@ -471,13 +554,24 @@ export default function OrganizerAttendeesPage() {
             </div>
             <h3 className="text-base font-semibold text-slate-800 mb-1">Failed to Load Attendees</h3>
             <p className="text-sm text-slate-500 mb-4">{error}</p>
-            <button
-              type="button"
-              onClick={() => setRefreshKey((k) => k + 1)}
-              className="px-4 py-2 bg-[#00685F] text-white rounded-xl text-sm font-semibold hover:bg-[#00524b] transition-all cursor-pointer"
-            >
-              Retry
-            </button>
+            <div className="flex items-center justify-center gap-3 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setRefreshKey((k) => k + 1)}
+                className="px-4 py-2 bg-[#00685F] text-white rounded-xl text-sm font-semibold hover:bg-[#00524b] transition-all cursor-pointer"
+              >
+                Retry
+              </button>
+              {selectedEventId !== "ALL" && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-4 py-2 bg-white border border-slate-300 text-slate-700 rounded-xl text-sm font-semibold hover:bg-slate-50 transition-all cursor-pointer"
+                >
+                  View All Events
+                </button>
+              )}
+            </div>
           </div>
         )}
 

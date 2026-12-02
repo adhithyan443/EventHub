@@ -303,19 +303,38 @@ export default function AdminEventDetailDrawer({
                     </div>
 
                     <div className="pt-2 border-t border-[#f1f3ff] text-xs">
-                      <span className="text-[#3d4947] block">Location:</span>
+                      <span className="text-[#3d4947] block">Location ({currentEvent.event_type || "PHYSICAL"}):</span>
                       {currentEvent.event_type === "ONLINE" ? (
                         <span className="font-semibold text-[#00685f] break-all">
                           {currentEvent.online_url || "Online Stream"}
                         </span>
                       ) : (
-                        <div className="font-medium text-[#141b2b]">
-                          <div className="font-semibold text-sm">
-                            {venue?.name || currentEvent.venue_name || "Physical Venue"}
+                        <div className="font-medium text-[#141b2b] space-y-1">
+                          <div>
+                            <div className="font-semibold text-sm">
+                              {venue?.name || currentEvent.venue_name || "Physical Venue"}
+                            </div>
+                            <div className="text-[#3d4947]">
+                              {venue?.address || ""}{venue?.city ? `, ${venue.city}` : ""}{venue?.state ? `, ${venue.state}` : ""}
+                            </div>
                           </div>
-                          <div className="text-[#3d4947]">
-                            {venue?.address || ""}{venue?.city ? `, ${venue.city}` : ""}{venue?.state ? `, ${venue.state}` : ""}
-                          </div>
+                          {currentEvent.event_type === "HYBRID" && (
+                            <div className="pt-1 text-[#00685f] break-all">
+                              <span className="font-semibold">Online Stream: </span>
+                              {currentEvent.online_url ? (
+                                <a
+                                  href={currentEvent.online_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="underline hover:text-[#004f48]"
+                                >
+                                  {currentEvent.online_url}
+                                </a>
+                              ) : (
+                                "Stream URL not configured"
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

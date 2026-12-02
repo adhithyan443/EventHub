@@ -101,6 +101,12 @@ type TicketRepository interface {
 		filter OrganizerAttendeeFilter,
 	) (*OrganizerAttendeeListResult, error)
 
+	StreamOrganizerAttendees(
+		ctx context.Context,
+		filter OrganizerAttendeeFilter,
+		fn func(OrganizerAttendeeListItem) error,
+	) error
+
 	GetOrganizerAttendeeStats(
 		ctx context.Context,
 		filter OrganizerAttendeeFilter,

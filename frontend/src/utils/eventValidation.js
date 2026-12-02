@@ -12,6 +12,9 @@ export const isUUID = (str) =>
     str
   );
 
+export const MAX_HIGHLIGHTS_LENGTH = 1000;
+export const MAX_RULES_LENGTH = 1000;
+
 export const VALID_VISIBILITIES = ["PUBLIC", "PRIVATE"];
 export const VALID_REFUND_POLICIES = ["FULL", "PARTIAL", "NO_REFUND"];
 export const VALID_CANCELLATION_DEADLINES = [
@@ -20,6 +23,729 @@ export const VALID_CANCELLATION_DEADLINES = [
   "7 days before event",
   "14 days before event",
 ];
+
+export const validateEventRules = (rules) => {
+  if (rules === undefined || rules === null) {
+    return null;
+  }
+  if (typeof rules !== "string") {
+    return "Event rules must be text.";
+  }
+  if (rules.trim().length > MAX_RULES_LENGTH) {
+    return `Event rules cannot exceed ${MAX_RULES_LENGTH} characters.`;
+  }
+  return null;
+};
+
+export const validateAttendeeInformation = (attendeeInfo) => {
+  if (attendeeInfo === undefined || attendeeInfo === null) {
+    return null;
+  }
+  if (typeof attendeeInfo !== "string") {
+    return "Attendee information must be text.";
+  }
+  return null;
+};
+
+export const isValidPartialRefundPercentage = (value) => {
+  if (value === "" || value === null || value === undefined) {
+    return false;
+  }
+  if (typeof value === "string" && value.trim() === "") {
+    return false;
+  }
+  const num = Number(value);
+  return Number.isInteger(num) && num >= 1 && num <= 99;
+};
+
+export const mapHoursToCancellationDeadline = (hours) => {
+  const numHours = Number(hours);
+  if (numHours === 24) return "24 hours before event";
+  if (numHours === 48) return "48 hours before event";
+  if (numHours === 168) return "7 days before event";
+  if (numHours === 336) return "14 days before event";
+  return "";
+};
+
+/**
+ * Synchronizes cancellation policy fields immediately whenever a toggle,
+ * policy selection, or refund percentage changes.
+ */
+export const synchronizeCancellationPolicy = (
+  currentPolicy = {},
+  policyUpdates = {},
+  lastValidPartialPercentage = null
+) => {
+  const prev =
+    currentPolicy && typeof currentPolicy === "object" ? currentPolicy : {};
+  const updates =
+    policyUpdates && typeof policyUpdates === "object" ? policyUpdates : {};
+
+  const hasAllowUpdate = Object.prototype.hasOwnProperty.call(
+    updates,
+    "allowCancellation"
+  );
+  const allowCancellation = hasAllowUpdate
+    ? Boolean(updates.allowCancellation)
+    : Boolean(prev.allowCancellation);
+
+  const organizerPolicyAccepted = Object.prototype.hasOwnProperty.call(
+    updates,
+    "organizerPolicyAccepted"
+  )
+    ? Boolean(updates.organizerPolicyAccepted)
+    : Boolean(prev.organizerPolicyAccepted);
+
+  if (!allowCancellation) {
+    return {
+      allowCancellation: false,
+      cancellationDeadline: "",
+      refundPolicy: "NO_REFUND",
+      refundPercentage: 0,
+      organizerPolicyAccepted,
+    };
+  }
+
+  const hasPolicyUpdate = Object.prototype.hasOwnProperty.call(
+    updates,
+    "refundPolicy"
+  );
+  const prevNormPolicy = String(prev.refundPolicy || "").trim().toUpperCase();
+  const rawNextPolicy = hasPolicyUpdate ? updates.refundPolicy : prev.refundPolicy;
+  const normPolicy = String(rawNextPolicy || "").trim().toUpperCase();
+
+  const cancellationDeadline = Object.prototype.hasOwnProperty.call(
+    updates,
+    "cancellationDeadline"
+  )
+    ? updates.cancellationDeadline || ""
+    : prev.cancellationDeadline || "";
+
+  let refundPercentage;
+  const hasPercentageUpdate = Object.prototype.hasOwnProperty.call(
+    updates,
+    "refundPercentage"
+  );
+
+  if (normPolicy === "FULL") {
+    refundPercentage = 100;
+  } else if (normPolicy === "NO_REFUND") {
+    refundPercentage = 0;
+  } else if (normPolicy === "PARTIAL") {
+    if (hasPercentageUpdate) {
+      const raw = updates.refundPercentage;
+      if (
+        raw === "" ||
+        raw === null ||
+        raw === undefined ||
+        (typeof raw === "string" && raw.trim() === "")
+      ) {
+        refundPercentage = "";
+      } else {
+        const parsed = Number(raw);
+        refundPercentage = Number.isNaN(parsed) ? "" : parsed;
+      }
+    } else if (hasPolicyUpdate && prevNormPolicy !== "PARTIAL") {
+      if (isValidPartialRefundPercentage(lastValidPartialPercentage)) {
+        refundPercentage = Number(lastValidPartialPercentage);
+      } else if (isValidPartialRefundPercentage(prev.refundPercentage)) {
+        refundPercentage = Number(prev.refundPercentage);
+      } else {
+        refundPercentage = "";
+      }
+    } else if (
+      prev.refundPercentage === "" ||
+      prev.refundPercentage === null ||
+      prev.refundPercentage === undefined
+    ) {
+      refundPercentage = "";
+    } else {
+      refundPercentage = prev.refundPercentage;
+    }
+  } else {
+    refundPercentage = hasPercentageUpdate ? updates.refundPercentage ?? "" : "";
+  }
+
+  return {
+    allowCancellation: true,
+    cancellationDeadline,
+    refundPolicy: normPolicy,
+    refundPercentage,
+    organizerPolicyAccepted,
+  };
+};
+
+const normalizeCancellationRecord = (cancellation) => {
+  if (!cancellation || typeof cancellation !== "object") {
+    return {
+      allowCancellation: false,
+      deadlineHours: 0,
+      refundPolicy: "NO_REFUND",
+      refundPercentage: 0,
+    };
+  }
+
+  const allowCancellation = Boolean(
+    cancellation.CancellationAllowed ?? cancellation.cancellation_allowed
+  );
+
+  if (!allowCancellation) {
+    return {
+      allowCancellation: false,
+      deadlineHours: 0,
+      refundPolicy: "NO_REFUND",
+      refundPercentage: 0,
+    };
+  }
+
+  const rawHours =
+    cancellation.CancellationDeadlineHours ??
+    cancellation.cancellation_deadline_hours ??
+    0;
+  const parsedHours = Number(rawHours);
+  const deadlineHours =
+    Number.isInteger(parsedHours) && parsedHours > 0 ? parsedHours : "";
+
+  const rawPolicy = String(
+    cancellation.RefundPolicy ?? cancellation.refund_policy ?? ""
+  )
+    .trim()
+    .toUpperCase();
+  const rawPct =
+    cancellation.RefundPercentage ?? cancellation.refund_percentage;
+  const hasRawPct =
+    rawPct !== "" &&
+    rawPct !== null &&
+    rawPct !== undefined &&
+    !(typeof rawPct === "string" && rawPct.trim() === "");
+  const pctNum = hasRawPct ? Number(rawPct) : NaN;
+
+  let refundPolicy = rawPolicy;
+  let refundPercentage;
+
+  if (rawPolicy === "FULL") {
+    refundPercentage = 100;
+  } else if (rawPolicy === "NO_REFUND") {
+    refundPercentage = 0;
+  } else if (rawPolicy === "PARTIAL") {
+    refundPercentage = isValidPartialRefundPercentage(pctNum) ? pctNum : "";
+  } else if (rawPolicy === "") {
+    if (isValidPartialRefundPercentage(pctNum)) {
+      refundPolicy = "PARTIAL";
+      refundPercentage = pctNum;
+    } else if (pctNum === 100) {
+      refundPolicy = "FULL";
+      refundPercentage = 100;
+    } else if (pctNum === 0) {
+      refundPolicy = "NO_REFUND";
+      refundPercentage = 0;
+    } else {
+      refundPolicy = "";
+      refundPercentage = "";
+    }
+  } else {
+    refundPolicy = "";
+    refundPercentage = "";
+  }
+
+  return {
+    allowCancellation: true,
+    deadlineHours,
+    refundPolicy,
+    refundPercentage,
+  };
+};
+
+/**
+ * Safely normalizes legacy backend cancellation records during edit-mode hydration
+ * without fabricating an arbitrary percentage default.
+ */
+export const normalizeHydratedCancellationPolicy = (cancellation) => {
+  const normalized = normalizeCancellationRecord(cancellation);
+  if (!normalized.allowCancellation) {
+    return {
+      allowCancellation: false,
+      cancellationDeadline: "",
+      refundPolicy: "NO_REFUND",
+      refundPercentage: 0,
+      organizerPolicyAccepted: true,
+    };
+  }
+
+  return {
+    allowCancellation: true,
+    cancellationDeadline: mapHoursToCancellationDeadline(normalized.deadlineHours),
+    refundPolicy: normalized.refundPolicy,
+    refundPercentage: normalized.refundPercentage,
+    organizerPolicyAccepted: true,
+  };
+};
+
+const validateEnabledRefundFields = (refundPolicy, rawPct) => {
+  const normPolicy = String(refundPolicy || "").trim().toUpperCase();
+  const hasRawPct =
+    rawPct !== undefined &&
+    rawPct !== null &&
+    !(typeof rawPct === "string" && rawPct.trim() === "");
+  const refundPct = hasRawPct ? Number(rawPct) : NaN;
+
+  if (!normPolicy || !VALID_REFUND_POLICIES.includes(normPolicy)) {
+    return "Please select a valid refund policy.";
+  }
+
+  if (normPolicy === "FULL" && (!hasRawPct || refundPct !== 100)) {
+    return "Full refund policy requires a 100% refund percentage.";
+  }
+
+  if (normPolicy === "PARTIAL") {
+    if (!hasRawPct || !Number.isFinite(refundPct)) {
+      return "Please enter a partial refund percentage between 1% and 99%.";
+    }
+    if (!Number.isInteger(refundPct)) {
+      return "Partial refund percentage must be a whole number between 1% and 99%.";
+    }
+    if (refundPct < 1 || refundPct > 99) {
+      return "Partial refund percentage must be between 1% and 99%.";
+    }
+  }
+
+  if (normPolicy === "NO_REFUND" && (!hasRawPct || refundPct !== 0)) {
+    return "No refund policy requires a 0% refund percentage.";
+  }
+
+  return null;
+};
+
+/**
+ * Validates cancellation policy configuration consistently across Step 2, draft saves, and publishing.
+ */
+export const validateCancellationPolicy = (cancellationPolicy) => {
+  if (!cancellationPolicy || typeof cancellationPolicy !== "object") {
+    return "Cancellation policy is required.";
+  }
+
+  if (typeof cancellationPolicy.allowCancellation !== "boolean") {
+    return "Please select whether ticket cancellation is allowed.";
+  }
+
+  const normPolicy = String(cancellationPolicy.refundPolicy || "")
+    .trim()
+    .toUpperCase();
+  const rawPct = cancellationPolicy.refundPercentage;
+  const hasRawPct =
+    rawPct !== undefined &&
+    rawPct !== null &&
+    !(typeof rawPct === "string" && rawPct.trim() === "");
+  const refundPct = hasRawPct ? Number(rawPct) : NaN;
+
+  if (!cancellationPolicy.allowCancellation) {
+    const rawDeadline = cancellationPolicy.cancellationDeadline;
+    const hasDeadline =
+      rawDeadline !== undefined &&
+      rawDeadline !== null &&
+      String(rawDeadline).trim() !== "" &&
+      String(rawDeadline).trim() !== "0";
+
+    if (hasDeadline) {
+      return "When cancellation is disabled, cancellation deadline must be 0.";
+    }
+    if (normPolicy && normPolicy !== "NO_REFUND") {
+      return "When cancellation is disabled, refund policy must be No Refund.";
+    }
+    if (hasRawPct && refundPct !== 0) {
+      return "When cancellation is disabled, refund percentage must be 0%.";
+    }
+    return null;
+  }
+
+  if (
+    !VALID_CANCELLATION_DEADLINES.includes(
+      cancellationPolicy.cancellationDeadline
+    )
+  ) {
+    return "Please select a valid cancellation deadline.";
+  }
+
+  return validateEnabledRefundFields(normPolicy, rawPct);
+};
+
+export const extractAdminCancellationFromEvent = (ev, details = null) => {
+  const cancellationRecord =
+    details?.cancellation ??
+    details?.Cancellation ??
+    ev?.cancellation ??
+    ev?.Cancellation ??
+    null;
+
+  if (cancellationRecord && typeof cancellationRecord === "object") {
+    const norm = normalizeCancellationRecord(cancellationRecord);
+    return {
+      hasCancellationData: true,
+      cancellation_allowed: norm.allowCancellation,
+      cancellation_deadline_hours: norm.deadlineHours,
+      refund_policy: norm.refundPolicy,
+      refund_percentage: norm.refundPercentage,
+    };
+  }
+
+  const hasFlatFields =
+    ev &&
+    typeof ev === "object" &&
+    (ev.cancellation_allowed !== undefined ||
+      ev.CancellationAllowed !== undefined);
+
+  if (hasFlatFields) {
+    const norm = normalizeCancellationRecord(ev);
+    return {
+      hasCancellationData: true,
+      cancellation_allowed: norm.allowCancellation,
+      cancellation_deadline_hours: norm.deadlineHours,
+      refund_policy: norm.refundPolicy,
+      refund_percentage: norm.refundPercentage,
+    };
+  }
+
+  return {
+    hasCancellationData: false,
+    cancellation_allowed: null,
+    cancellation_deadline_hours: "",
+    refund_policy: "",
+    refund_percentage: "",
+  };
+};
+
+export const buildAdminEventInitialFormData = (ev, details = null) => {
+  const sourceEvent = details?.event || ev || {};
+  const sourceContact = details?.contact || ev?.contact || {};
+  const sourceSetting = details?.setting || ev?.setting || {};
+  const sourceSchedule = details?.schedule || ev?.schedule || {};
+  const cancellationState = extractAdminCancellationFromEvent(ev, details);
+
+  const eventDateRaw =
+    sourceSchedule.EventDate ??
+    sourceSchedule.event_date ??
+    sourceEvent.event_date ??
+    ev?.event_date;
+  const startTimeRaw =
+    sourceSchedule.StartTime ??
+    sourceSchedule.start_time ??
+    sourceEvent.start_time ??
+    ev?.start_time;
+  const endTimeRaw =
+    sourceSchedule.EndTime ??
+    sourceSchedule.end_time ??
+    sourceEvent.end_time ??
+    ev?.end_time;
+  const bookingLimitRaw =
+    sourceSetting.BookingLimitPerUser ??
+    sourceSetting.booking_limit_per_user ??
+    sourceEvent.booking_limit_per_user ??
+    ev?.booking_limit_per_user;
+
+  return {
+    title: sourceEvent.Title ?? sourceEvent.title ?? "",
+    description: sourceEvent.Description ?? sourceEvent.description ?? "",
+    banner_url: sourceEvent.BannerURL ?? sourceEvent.banner_url ?? "",
+    language: sourceEvent.Language ?? sourceEvent.language ?? "",
+    age_restriction:
+      sourceEvent.AgeRestriction ?? sourceEvent.age_restriction ?? 0,
+    highlights: sourceEvent.Highlights ?? sourceEvent.highlights ?? "",
+    rules: sourceEvent.Rules ?? sourceEvent.rules ?? "",
+    attendee_information:
+      sourceEvent.AttendeeInformation ??
+      sourceEvent.attendee_information ??
+      "",
+
+    contact_name:
+      sourceContact.Name ??
+      sourceContact.name ??
+      ev?.contact_name ??
+      "",
+    contact_phone:
+      sourceContact.Phone ??
+      sourceContact.phone ??
+      ev?.contact_phone ??
+      "",
+    contact_email:
+      sourceContact.Email ??
+      sourceContact.email ??
+      ev?.contact_email ??
+      "",
+
+    // Draft-only structural fields
+    category_id: sourceEvent.CategoryID ?? sourceEvent.category_id ?? ev?.category_id ?? "",
+    event_type:
+      sourceEvent.EventType ?? sourceEvent.event_type ?? ev?.event_type ?? "PHYSICAL",
+    online_url: sourceEvent.OnlineURL ?? sourceEvent.online_url ?? ev?.online_url ?? "",
+    event_date: eventDateRaw ? String(eventDateRaw).split("T")[0] : "",
+    start_time: startTimeRaw ? String(startTimeRaw).substring(11, 16) : "",
+    end_time: endTimeRaw ? String(endTimeRaw).substring(11, 16) : "",
+    is_all_day: Boolean(
+      sourceSchedule.IsAllDay ?? sourceSchedule.is_all_day ?? sourceEvent.is_all_day ?? ev?.is_all_day
+    ),
+    booking_limit_per_user:
+      bookingLimitRaw !== undefined && bookingLimitRaw !== null && bookingLimitRaw !== ""
+        ? bookingLimitRaw
+        : "",
+    ...cancellationState,
+  };
+};
+
+export const synchronizeAdminCancellationFields = (
+  currentFormData,
+  updates,
+  lastValidPartialPercentage = null
+) => {
+  const normalizedUpdates = {};
+  if (updates && typeof updates === "object") {
+    if (Object.prototype.hasOwnProperty.call(updates, "allowCancellation")) {
+      normalizedUpdates.allowCancellation = updates.allowCancellation;
+    } else if (
+      Object.prototype.hasOwnProperty.call(updates, "cancellation_allowed")
+    ) {
+      normalizedUpdates.allowCancellation = updates.cancellation_allowed;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "refundPolicy")) {
+      normalizedUpdates.refundPolicy = updates.refundPolicy;
+    } else if (Object.prototype.hasOwnProperty.call(updates, "refund_policy")) {
+      normalizedUpdates.refundPolicy = updates.refund_policy;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "refundPercentage")) {
+      normalizedUpdates.refundPercentage = updates.refundPercentage;
+    } else if (
+      Object.prototype.hasOwnProperty.call(updates, "refund_percentage")
+    ) {
+      normalizedUpdates.refundPercentage = updates.refund_percentage;
+    }
+  }
+
+  const synced = synchronizeCancellationPolicy(
+    {
+      allowCancellation: Boolean(currentFormData?.cancellation_allowed),
+      cancellationDeadline: "",
+      refundPolicy: currentFormData?.refund_policy || "",
+      refundPercentage: currentFormData?.refund_percentage ?? "",
+      organizerPolicyAccepted: true,
+    },
+    normalizedUpdates,
+    lastValidPartialPercentage
+  );
+
+  const hasHoursUpdate = Object.prototype.hasOwnProperty.call(
+    updates || {},
+    "cancellation_deadline_hours"
+  );
+  let nextHours;
+  if (!synced.allowCancellation) {
+    nextHours = 0;
+  } else if (hasHoursUpdate) {
+    const rawHours = updates.cancellation_deadline_hours;
+    if (
+      rawHours === "" ||
+      rawHours === null ||
+      rawHours === undefined ||
+      (typeof rawHours === "string" && rawHours.trim() === "")
+    ) {
+      nextHours = "";
+    } else {
+      const parsed = Number(rawHours);
+      nextHours = Number.isNaN(parsed) ? "" : parsed;
+    }
+  } else if (
+    currentFormData?.cancellation_deadline_hours === 0 ||
+    currentFormData?.cancellation_deadline_hours === "0"
+  ) {
+    nextHours = "";
+  } else {
+    nextHours = currentFormData?.cancellation_deadline_hours ?? "";
+  }
+
+  return {
+    ...currentFormData,
+    hasCancellationData: true,
+    cancellation_allowed: synced.allowCancellation,
+    cancellation_deadline_hours: nextHours,
+    refund_policy: synced.refundPolicy,
+    refund_percentage: synced.refundPercentage,
+  };
+};
+
+export const validateAdminCancellationForm = (formData) => {
+  if (!formData?.hasCancellationData) {
+    return null;
+  }
+
+  if (typeof formData.cancellation_allowed !== "boolean") {
+    return "Please select whether ticket cancellation is allowed.";
+  }
+
+  const normPolicy = String(formData.refund_policy || "").trim().toUpperCase();
+  const rawPct = formData.refund_percentage;
+  const hasRawPct =
+    rawPct !== undefined &&
+    rawPct !== null &&
+    !(typeof rawPct === "string" && rawPct.trim() === "");
+  const refundPct = hasRawPct ? Number(rawPct) : NaN;
+
+  const rawHours = formData.cancellation_deadline_hours;
+  const hasRawHours =
+    rawHours !== undefined &&
+    rawHours !== null &&
+    !(typeof rawHours === "string" && rawHours.trim() === "");
+  const hoursNum = hasRawHours ? Number(rawHours) : NaN;
+
+  if (!formData.cancellation_allowed) {
+    if (hasRawHours && hoursNum !== 0) {
+      return "When cancellation is disabled, cancellation deadline must be 0.";
+    }
+    if (normPolicy && normPolicy !== "NO_REFUND") {
+      return "When cancellation is disabled, refund policy must be No Refund.";
+    }
+    if (hasRawPct && refundPct !== 0) {
+      return "When cancellation is disabled, refund percentage must be 0%.";
+    }
+    return null;
+  }
+
+  if (!hasRawHours || !Number.isInteger(hoursNum) || hoursNum <= 0) {
+    return "Cancellation deadline hours must be a whole number greater than 0.";
+  }
+
+  return validateEnabledRefundFields(normPolicy, rawPct);
+};
+
+export const buildAdminUpdateEventPayload = (
+  formData,
+  initialFormData,
+  { isDraft }
+) => {
+  const payload = {
+    title: String(formData.title || "").trim(),
+    description: String(formData.description || "").trim(),
+    banner_url: String(formData.banner_url || "").trim(),
+    language: formData.language || "",
+    age_restriction: parseInt(formData.age_restriction, 10) || 0,
+  };
+
+  const init = initialFormData || {};
+
+  const optionalTextFields = [
+    ["highlights", formData.highlights, init.highlights],
+    ["rules", formData.rules, init.rules],
+    ["attendee_information", formData.attendee_information, init.attendee_information],
+    ["contact_name", formData.contact_name, init.contact_name],
+    ["contact_phone", formData.contact_phone, init.contact_phone],
+    ["contact_email", formData.contact_email, init.contact_email],
+  ];
+
+  for (const [key, nextRaw, initRaw] of optionalTextFields) {
+    const nextVal = String(nextRaw || "").trim();
+    const initVal = String(initRaw || "").trim();
+    if (nextVal !== initVal) {
+      payload[key] = nextVal;
+    }
+  }
+
+  if (isDraft) {
+    if (formData.category_id) {
+      payload.category_id = formData.category_id;
+    }
+    if (formData.event_type) {
+      payload.event_type = formData.event_type;
+    }
+    if (formData.online_url) {
+      payload.online_url = formData.online_url;
+    }
+    if (formData.event_date) {
+      const dateObj = new Date(formData.event_date);
+      payload.event_date = dateObj.toISOString();
+    }
+    payload.is_all_day = Boolean(formData.is_all_day);
+    if (
+      formData.booking_limit_per_user !== "" &&
+      formData.booking_limit_per_user !== null &&
+      formData.booking_limit_per_user !== undefined
+    ) {
+      const parsedLimit = parseInt(formData.booking_limit_per_user, 10);
+      if (!Number.isNaN(parsedLimit) && parsedLimit > 0) {
+        payload.booking_limit_per_user = parsedLimit;
+      }
+    }
+
+    if (formData.hasCancellationData) {
+      const init = initialFormData || {};
+      const cancellationChanged =
+        !init.hasCancellationData ||
+        formData.cancellation_allowed !== init.cancellation_allowed ||
+        String(formData.cancellation_deadline_hours ?? "") !==
+          String(init.cancellation_deadline_hours ?? "") ||
+        String(formData.refund_policy || "").trim().toUpperCase() !==
+          String(init.refund_policy || "").trim().toUpperCase() ||
+        String(formData.refund_percentage ?? "") !==
+          String(init.refund_percentage ?? "");
+
+      if (cancellationChanged) {
+        if (!formData.cancellation_allowed) {
+          payload.cancellation_allowed = false;
+          payload.cancellation_deadline_hours = 0;
+          payload.refund_policy = "NO_REFUND";
+          payload.refund_percentage = 0;
+        } else {
+          const normPolicy = String(formData.refund_policy || "")
+            .trim()
+            .toUpperCase();
+          payload.cancellation_allowed = true;
+          payload.cancellation_deadline_hours = parseInt(
+            formData.cancellation_deadline_hours,
+            10
+          );
+          payload.refund_policy = normPolicy;
+          payload.refund_percentage =
+            normPolicy === "FULL"
+              ? 100
+              : normPolicy === "NO_REFUND"
+              ? 0
+              : parseInt(formData.refund_percentage, 10);
+        }
+      }
+    }
+  }
+
+  return payload;
+};
+
+export const buildCancellationPayload = (cancellationPolicy) => {
+  const allowCancellation = Boolean(cancellationPolicy?.allowCancellation);
+  if (!allowCancellation) {
+    return {
+      cancellation_allowed: false,
+      cancellation_deadline_hours: 0,
+      refund_policy: "NO_REFUND",
+      refund_percentage: 0,
+    };
+  }
+
+  const normPolicy = String(cancellationPolicy?.refundPolicy || "")
+    .trim()
+    .toUpperCase();
+  const refundPercentage =
+    normPolicy === "FULL"
+      ? 100
+      : normPolicy === "NO_REFUND"
+      ? 0
+      : Number(cancellationPolicy?.refundPercentage || 0);
+
+  return {
+    cancellation_allowed: true,
+    cancellation_deadline_hours: parseDeadlineHours(
+      cancellationPolicy?.cancellationDeadline
+    ),
+    refund_policy: normPolicy,
+    refund_percentage: refundPercentage,
+  };
+};
 
 export const isValidEmail = (email) =>
   typeof email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
@@ -214,30 +940,24 @@ export const validateEventForDraft = ({
   }
 
   // 6. Cancellation Policy
-  const cancellationPolicy = eventDetails?.cancellationPolicy;
-  if (!cancellationPolicy) {
-    return "Cancellation policy is required.";
+  const cancellationError = validateCancellationPolicy(
+    eventDetails?.cancellationPolicy
+  );
+  if (cancellationError) {
+    return cancellationError;
   }
-  if (cancellationPolicy.allowCancellation) {
-    if (!VALID_CANCELLATION_DEADLINES.includes(cancellationPolicy.cancellationDeadline)) {
-      return "Please select a valid cancellation deadline.";
-    }
-    if (!VALID_REFUND_POLICIES.includes(cancellationPolicy.refundPolicy)) {
-      return "Please select a valid refund policy.";
-    }
-    const refundPct = Number(cancellationPolicy.refundPercentage);
-    if (cancellationPolicy.refundPolicy === "FULL" && refundPct !== 100) {
-      return "Full refund policy requires 100% refund percentage.";
-    }
-    if (
-      cancellationPolicy.refundPolicy === "PARTIAL" &&
-      (Number.isNaN(refundPct) || refundPct <= 0 || refundPct >= 100)
-    ) {
-      return "Partial refund policy requires a refund percentage between 1% and 99%.";
-    }
-    if (cancellationPolicy.refundPolicy === "NO_REFUND" && refundPct !== 0) {
-      return "No refund policy requires 0% refund percentage.";
-    }
+
+  // 6b. Rules & Attendee Information (Optional)
+  const rulesError = validateEventRules(eventDetails?.rules);
+  if (rulesError) {
+    return rulesError;
+  }
+
+  const attendeeInfoError = validateAttendeeInformation(
+    eventDetails?.attendeeInformation
+  );
+  if (attendeeInfoError) {
+    return attendeeInfoError;
   }
 
   // 7. Contact Information (Optional, but must be complete if any field is provided)

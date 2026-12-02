@@ -12,6 +12,7 @@ import {
 import { formatCurrency } from "../../../utils/formatters";
 import { resolvePaymentSummaryDisplayState } from "../../../utils/paymentSummary";
 import { getEffectiveEventStatus } from "../../../utils/eventLifecycle";
+import { shouldShowOnlineStreamURL } from "../../../utils/eventDisplay";
 import { ORGANIZER_ROUTES } from "../../../constants/eventConstants";
 
 export default function EventDetailsContent({
@@ -202,8 +203,8 @@ export default function EventDetailsContent({
         </div>
       </div>
 
-      {/* Key Metrics Grid (4 Bento Cards) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Key Metrics Grid (3 Distinct KPI Cards) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {/* Total Revenue */}
         <div className="bg-white border border-[#bcc9c6] rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
@@ -275,47 +276,25 @@ export default function EventDetailsContent({
           </div>
         </div>
 
-        {/* Date & Schedule */}
+        {/* Available Capacity & Event Format */}
         <div className="bg-white border border-[#bcc9c6] rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-[#565e74] uppercase tracking-wider">
-              Event Date
+              Available Inventory
             </span>
             <div className="size-8 rounded-lg bg-[#f1f3ff] flex items-center justify-center text-[#141b2b]">
-              <CalendarDetailIcon className="size-4 text-[#141b2b]" />
+              <CheckCircleIcon className="size-4 text-[#00685f]" />
             </div>
           </div>
 
           <div className="flex flex-col">
-            <span className="text-xl sm:text-2xl font-bold text-[#141b2b]">
-              {formatDate(schedule?.EventDate)}
+            <span className="text-2xl sm:text-3xl font-bold text-[#141b2b]">
+              {Math.max(ticketCapacity - ticketsSold, 0).toLocaleString()}
+              <span className="text-sm font-normal text-[#565e74]"> remaining</span>
             </span>
             <span className="text-xs text-[#565e74] mt-0.5">
-              {formatTimeRange()}
-            </span>
-          </div>
-        </div>
-
-        {/* Venue & Location */}
-        <div className="bg-white border border-[#bcc9c6] rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between gap-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#565e74] uppercase tracking-wider">
-              Location / City
-            </span>
-            <div className="size-8 rounded-lg bg-[#f1f3ff] flex items-center justify-center text-[#141b2b]">
-              <MapPinDetailIcon className="size-4 text-[#141b2b]" />
-            </div>
-          </div>
-
-          <div className="flex flex-col">
-            <span className="text-xl sm:text-2xl font-bold text-[#141b2b] truncate">
-              {venue?.Name || (eventData.EventType === "ONLINE" ? "Online Event" : "Physical Venue")}
-            </span>
-            <span className="text-xs text-[#565e74] mt-0.5 truncate">
-              {venue?.City ||
-                (eventData.EventType === "ONLINE"
-                  ? "Virtual Stream"
-                  : "Location unavailable")}
+              {eventData.EventType || "PHYSICAL"} •{" "}
+              {eventData.BookingLimitPerUser || 5} max tickets / user
             </span>
           </div>
         </div>
@@ -341,10 +320,6 @@ export default function EventDetailsContent({
               )}
 
               <div className="absolute top-4 left-4 flex gap-2">
-                <span className="bg-[#00685f] text-white text-[11px] font-bold px-3 py-1 rounded-full uppercase tracking-wider shadow-sm">
-                  {eventData.CategoryName || "Uncategorized"}
-                </span>
-
                 <span className="bg-white/90 backdrop-blur-xs text-[#141b2b] text-[11px] font-bold px-3 py-1 rounded-full shadow-sm">
                   {eventData.AgeRestriction
                     ? `${eventData.AgeRestriction}+`
@@ -607,22 +582,6 @@ export default function EventDetailsContent({
 
               <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#00685f]/10 text-[#00685f]">
                 {ticketCapacity.toLocaleString()} Total Capacity
-              </span>
-            </div>
-
-            {/* Ticket Type / Seating Mode Banner */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-[#f1f3ff] border border-[#bcc9c6]/40 text-xs">
-              <div className="flex items-center gap-2">
-                <span className="text-[#565e74] font-medium">Ticketing Type:</span>
-                <span className="font-bold text-[#141b2b]">
-                  {isSeated ? "Reserved Seating" : "General Admission"}
-                </span>
-              </div>
-
-              <span className="text-[#565e74]">
-                {isSeated
-                  ? "Attendees select designated reserved seats from the configured layout below."
-                  : "Open seating or standing admission with standard tier-based access."}
               </span>
             </div>
 
@@ -941,19 +900,31 @@ export default function EventDetailsContent({
                 <span className="font-semibold text-[#141b2b] uppercase tracking-wider text-[11px] text-[#565e74]">
                   Event Rules & Regulations
                 </span>
-                <p className="text-[#565e74] whitespace-pre-line leading-relaxed">
-                  {eventData.Rules || "Standard venue rules apply."}
-                </p>
+                {eventData.Rules && eventData.Rules.trim() !== "" ? (
+                  <p className="text-[#565e74] whitespace-pre-line leading-relaxed">
+                    {eventData.Rules.trim()}
+                  </p>
+                ) : (
+                  <p className="text-[#6b7280] italic leading-relaxed">
+                    No event rules specified.
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5">
                 <span className="font-semibold text-[#141b2b] uppercase tracking-wider text-[11px] text-[#565e74]">
-                  Arrival & Check-in Notes
+                  Attendee Information
                 </span>
-                <p className="text-[#565e74] whitespace-pre-line leading-relaxed">
-                  {eventData.AttendeeInformation ||
-                    "Check-in instructions will be delivered with ticket confirmation."}
-                </p>
+                {eventData.AttendeeInformation &&
+                eventData.AttendeeInformation.trim() !== "" ? (
+                  <p className="text-[#565e74] whitespace-pre-line leading-relaxed">
+                    {eventData.AttendeeInformation.trim()}
+                  </p>
+                ) : (
+                  <p className="text-[#6b7280] italic leading-relaxed">
+                    No attendee information specified.
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -1030,10 +1001,18 @@ export default function EventDetailsContent({
                     </span>
                   )}
 
-                  {eventData.EventType === "ONLINE" && eventData.OnlineURL && (
-                    <span className="text-xs text-[#00685f] mt-1 truncate">
-                      Online link: {eventData.OnlineURL}
-                    </span>
+                  {shouldShowOnlineStreamURL(eventData.EventType, eventData.OnlineURL) && (
+                    <div className="text-xs text-[#00685f] mt-1.5 break-all">
+                      <span className="font-semibold">Online stream: </span>
+                      <a
+                        href={eventData.OnlineURL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline hover:text-[#004f48]"
+                      >
+                        {eventData.OnlineURL}
+                      </a>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1084,22 +1063,12 @@ export default function EventDetailsContent({
                 </span>
               </div>
 
-              <div className="flex justify-between py-1 border-b border-[#bcc9c6]/20">
+              <div className="flex justify-between py-1">
                 <span className="text-[#565e74]">Deadline:</span>
                 <span className="font-semibold text-[#141b2b]">
                   {getCancellationDeadline()}
                 </span>
               </div>
-
-              {cancellation?.RefundPercentage !== undefined &&
-                cancellation?.RefundPolicy === "PARTIAL" && (
-                  <div className="flex justify-between py-1">
-                    <span className="text-[#565e74]">Refund Percentage:</span>
-                    <span className="font-semibold text-[#141b2b]">
-                      {cancellation.RefundPercentage}%
-                    </span>
-                  </div>
-                )}
             </div>
           </div>
 

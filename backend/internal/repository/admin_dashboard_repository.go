@@ -70,11 +70,10 @@ func (r *adminDashboardRepository) GetPlatformOverview(ctx context.Context) (*do
 			(SELECT COUNT(*) FROM events) AS total_events,
 			(SELECT COUNT(*) FROM events AS e LEFT JOIN event_schedules AS es ON es.event_id = e.id WHERE %s) AS active_events,
 			(SELECT COUNT(*) FROM bookings) AS total_bookings,
-			(SELECT COALESCE(SUM(bi.quantity), 0) 
-			 FROM booking_items bi 
-			 JOIN bookings b ON b.id = bi.booking_id 
-			 WHERE b.status = 'CONFIRMED') AS tickets_sold
-	`, activePublishedEventsConditionSQL)
+			(SELECT COALESCE(SUM(%s), 0)
+			 FROM bookings b
+			 WHERE b.deleted_at IS NULL) AS tickets_sold
+	`, activePublishedEventsConditionSQL, authoritativeActiveTicketsForBookingExprSQL)
 
 	var row platformOverviewRow
 	if err := r.db.WithContext(ctx).Raw(queryStr, nowWall).Scan(&row).Error; err != nil {
@@ -351,13 +350,12 @@ func (r *adminDashboardRepository) GetTrends(
 	// 3. Booking Trends
 	var bookingRows []trendPeriodBookings
 	bookingErr := r.db.WithContext(ctx).Table("bookings AS b").
-		Select(`
+		Select(fmt.Sprintf(`
 			TO_CHAR(DATE_TRUNC('month', b.created_at), 'YYYY-MM') AS period,
 			COUNT(b.id) AS booking_count,
-			COALESCE(SUM(CASE WHEN b.status = 'CONFIRMED' THEN (
-				SELECT COALESCE(SUM(bi.quantity), 0) FROM booking_items bi WHERE bi.booking_id = b.id
-			) ELSE 0 END), 0) AS tickets_sold
-		`).
+			COALESCE(SUM(%s), 0) AS tickets_sold
+		`, authoritativeActiveTicketsForBookingExprSQL)).
+		Where("b.deleted_at IS NULL").
 		Where("b.created_at >= ? AND b.created_at <= ?", *fromUTC, *toUTC).
 		Group("DATE_TRUNC('month', b.created_at)").
 		Order("period ASC").

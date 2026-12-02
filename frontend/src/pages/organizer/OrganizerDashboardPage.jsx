@@ -14,6 +14,14 @@ import {
   formatRelativeTime,
   formatDateTime,
 } from "../../utils/formatters";
+import useOrganizerStore from "../../store/organizerStore";
+import useAuthStore from "../../store/authStore";
+import {
+  extractOrganizerOverview,
+  extractRecentPayments,
+  normalizeRecentOrderItem,
+  resolveOrganizerGreetingName,
+} from "../../utils/organizerDashboard";
 import imgBento1 from "../../assets/organizer/0b2568d2a1321299cd93ab73936efb2e8bc467fe.png";
 import imgBento2 from "../../assets/organizer/19e133c323acab8e7f7eaa83c9df050818d67ee4.png";
 import imgBento3 from "../../assets/organizer/4a3f88c97a88bb4cd6676d63cd40e72e066071b7.png";
@@ -37,6 +45,9 @@ function getStatusBadgeClass(status) {
 
 export default function OrganizerDashboardPage() {
   const navigate = useNavigate();
+  const organizerProfile = useOrganizerStore((s) => s.profile);
+  const fetchOrganizerProfile = useOrganizerStore((s) => s.fetchProfile);
+  const user = useAuthStore((s) => s.user);
 
   const [overview, setOverview] = useState(null);
   const [payments, setPayments] = useState([]);
@@ -58,17 +69,17 @@ export default function OrganizerDashboardPage() {
           getOrganizerEvents({ page: 1, limit: 3 }),
         ]);
 
+        if (!useOrganizerStore.getState().profile && typeof fetchOrganizerProfile === "function") {
+          fetchOrganizerProfile().catch(() => {});
+        }
+
         if (cancelled) return;
 
         if (overviewRes.status === "fulfilled") {
-          setOverview(overviewRes.value);
+          setOverview(extractOrganizerOverview(overviewRes.value));
         }
         if (paymentsRes.status === "fulfilled") {
-          const paymentList =
-            paymentsRes.value?.payments ??
-            paymentsRes.value?.data?.payments ??
-            [];
-          setPayments(paymentList);
+          setPayments(extractRecentPayments(paymentsRes.value));
         }
         if (eventsRes.status === "fulfilled") {
           const eventList =
@@ -96,18 +107,19 @@ export default function OrganizerDashboardPage() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, []);
+  }, [fetchOrganizerProfile]);
+
+  const greetingName = resolveOrganizerGreetingName({
+    profile: organizerProfile,
+    user,
+  });
 
   const metrics = [
     {
       title: "Organizer Earnings",
       value: loading
         ? "—"
-        : formatCurrency(
-            overview?.organizer_earnings ??
-              overview?.organizer_allocated_revenue ??
-              0
-          ),
+        : formatCurrency(overview?.organizer_earnings ?? 0),
       subtext: "Net proceeds after platform fee",
       icon: (
         <svg
@@ -129,13 +141,9 @@ export default function OrganizerDashboardPage() {
       title: "Gross Captured Revenue",
       value: loading
         ? "—"
-        : formatCurrency(
-            overview?.gross_captured_amount ??
-              overview?.total_ticket_sales_amount ??
-              0
-          ),
+        : formatCurrency(overview?.gross_captured_amount ?? 0),
       subtext: `Platform fee: ${
-        loading ? "—" : formatCurrency(overview?.platform_fees ?? 0)
+        loading ? "—" : formatCurrency(overview?.total_platform_fees ?? 0)
       }`,
       icon: (
         <svg
@@ -157,8 +165,8 @@ export default function OrganizerDashboardPage() {
       title: "Tickets Sold",
       value: loading
         ? "—"
-        : Number(overview?.tickets_sold ?? 0).toLocaleString(),
-      subtext: `${overview?.successful_payments_count ?? 0} paid bookings`,
+        : Number(overview?.total_tickets_sold ?? 0).toLocaleString(),
+      subtext: `${overview?.successfully_completed_payments_count ?? 0} paid bookings`,
       icon: (
         <svg
           className="size-5 text-[#00685f]"
@@ -179,12 +187,8 @@ export default function OrganizerDashboardPage() {
       title: "Total Transactions",
       value: loading
         ? "—"
-        : String(
-            overview?.total_payment_transactions_count ??
-              overview?.successful_payments_count ??
-              0
-          ),
-      subtext: `${overview?.active_events_count ?? 0} active events`,
+        : String(overview?.total_payments_count ?? 0),
+      subtext: `${overview?.total_events ?? 0} total events`,
       icon: (
         <svg
           className="size-5 text-[#141b2b]"
@@ -209,7 +213,7 @@ export default function OrganizerDashboardPage() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white border border-[#bcc9c6]/50 rounded-2xl p-4 sm:p-6 shadow-sm">
         <div className="flex flex-col gap-1">
           <h1 className="text-xl sm:text-2xl font-bold text-[#141b2b]">
-            Welcome back, Event Masters 👋
+            Welcome back, {greetingName} 👋
           </h1>
           <p className="text-[14px] text-[#565e74]">
             Here is what is happening across your events and ticket sales today.
@@ -343,7 +347,7 @@ export default function OrganizerDashboardPage() {
               <p className="text-xl font-bold text-[#ba1a1a] mt-1">
                 {loading
                   ? "—"
-                  : formatCurrency(overview?.platform_fees ?? 0)}
+                  : formatCurrency(overview?.total_platform_fees ?? 0)}
               </p>
               <span className="text-[11px] text-[#565e74] mt-0.5 block">
                 Platform service charge
@@ -356,11 +360,7 @@ export default function OrganizerDashboardPage() {
               <p className="text-xl font-bold text-emerald-900 mt-1">
                 {loading
                   ? "—"
-                  : formatCurrency(
-                      overview?.organizer_earnings ??
-                        overview?.organizer_allocated_revenue ??
-                        0
-                    )}
+                  : formatCurrency(overview?.organizer_earnings ?? 0)}
               </p>
               <span className="text-[11px] text-emerald-700 mt-0.5 block">
                 Allocated to organizer
@@ -386,7 +386,7 @@ export default function OrganizerDashboardPage() {
               Ticket Volume
             </h3>
             <span className="text-xs text-[#565e74]">
-              Total volume across all active events
+              Total volume across all events
             </span>
           </div>
 
@@ -395,7 +395,7 @@ export default function OrganizerDashboardPage() {
               <span className="text-xl font-bold text-[#141b2b]">
                 {loading
                   ? "—"
-                  : Number(overview?.tickets_sold ?? 0).toLocaleString()}
+                  : Number(overview?.total_tickets_sold ?? 0).toLocaleString()}
               </span>
               <span className="text-[11px] text-[#565e74]">Tickets Sold</span>
             </div>
@@ -405,7 +405,9 @@ export default function OrganizerDashboardPage() {
             <div className="flex items-center justify-between">
               <span className="text-[#3d4947]">Paid Bookings</span>
               <strong className="text-[#141b2b]">
-                {loading ? "—" : overview?.successful_payments_count ?? 0}
+                {loading
+                  ? "—"
+                  : overview?.successfully_completed_payments_count ?? 0}
               </strong>
             </div>
             <div className="flex items-center justify-between">
@@ -413,13 +415,13 @@ export default function OrganizerDashboardPage() {
               <strong className="text-[#141b2b]">
                 {loading
                   ? "—"
-                  : overview?.total_payment_transactions_count ?? 0}
+                  : overview?.total_payments_count ?? 0}
               </strong>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-[#3d4947]">Active Events</span>
+              <span className="text-[#3d4947]">Total Events</span>
               <strong className="text-[#141b2b]">
-                {loading ? "—" : overview?.active_events_count ?? 0}
+                {loading ? "—" : overview?.total_events ?? 0}
               </strong>
             </div>
           </div>
@@ -604,30 +606,27 @@ export default function OrganizerDashboardPage() {
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {payments.map((p) => {
-                  const orderRef =
-                    p.booking_reference ||
-                    (p.booking_id ? p.booking_id.slice(0, 8) : null) ||
-                    (p.payment_id ? p.payment_id.slice(0, 8) : "—");
-                  const qty = p.ticket_quantity || 1;
+                  const row = normalizeRecentOrderItem(p);
+                  const qty = p?.ticket_quantity || 1;
 
                   return (
                     <tr
-                      key={p.payment_id || orderRef}
+                      key={row.id}
                       className="hover:bg-gray-50/70 transition-colors"
                     >
                       <td className="px-5 py-3.5 font-mono font-semibold text-[#00685f]">
-                        {orderRef}
+                        {row.bookingNumber}
                       </td>
                       <td className="px-5 py-3.5 font-medium">
-                        {p.event_title || "—"}
+                        {row.eventTitle}
                       </td>
                       <td className="px-5 py-3.5">
                         <div className="flex flex-col">
                           <span className="font-semibold">
-                            {p.customer_name || "Guest Attendee"}
+                            {row.customerName}
                           </span>
                           <span className="text-[#565e74] text-[11px]">
-                            {p.customer_email || "—"}
+                            {row.customerEmail || "—"}
                           </span>
                         </div>
                       </td>
@@ -635,19 +634,19 @@ export default function OrganizerDashboardPage() {
                         {qty}x Ticket{qty > 1 ? "s" : ""}
                       </td>
                       <td className="px-5 py-3.5 font-semibold text-[#141b2b]">
-                        {formatCurrency(p.amount)}
+                        {formatCurrency(row.amount)}
                       </td>
                       <td className="px-5 py-3.5">
                         <span
                           className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${getStatusBadgeClass(
-                            p.payment_status
+                            row.status
                           )}`}
                         >
-                          {p.payment_status || "COMPLETED"}
+                          {row.status}
                         </span>
                       </td>
                       <td className="px-5 py-3.5 text-[#565e74]">
-                        {formatRelativeTime(p.created_at)}
+                        {formatRelativeTime(row.createdAt)}
                       </td>
                     </tr>
                   );
