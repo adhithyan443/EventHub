@@ -1246,13 +1246,6 @@ func (h *EventHandler) GetEventDetails(c *gin.Context) {
 			})
 
 		default:
-			h.logger.Error(
-				"event_details_handler_failed",
-				"user_id", userID,
-				"event_id", eventID,
-				"error", err,
-			)
-
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
 				"message": "failed to fetch event details",

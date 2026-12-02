@@ -142,6 +142,9 @@ func (m *mockBookingRepo) CountConfirmedByEventID(ctx context.Context, eventID u
 func (m *mockBookingRepo) GetBookingStatsByEventID(ctx context.Context, eventID uuid.UUID) (domain.AdminEventBookingStats, error) {
 	return domain.AdminEventBookingStats{}, nil
 }
+func (m *mockBookingRepo) GetConfirmedSoldByTicketTypeByEventID(ctx context.Context, eventID uuid.UUID) (map[uuid.UUID]int, error) {
+	return map[uuid.UUID]int{}, nil
+}
 func (m *mockBookingRepo) GetAdminEventBookingStats(ctx context.Context, eventID uuid.UUID) (domain.AdminEventBookingStats, error) {
 	return domain.AdminEventBookingStats{}, nil
 }

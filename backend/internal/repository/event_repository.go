@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -215,7 +216,7 @@ func (r *EventRepository) FindByOrganizerID(
 
 	listQuery := r.db.
 		Table("events AS e").
-		Select(`
+		Select(fmt.Sprintf(`
 			e.id,
 			e.organizer_id,
 			e.category_id,
@@ -276,42 +277,16 @@ func (r *EventRepository) FindByOrganizerID(
 				), 0)
 			END AS tickets_available,
 
-			CASE
-				WHEN eset.seat_layout_type = 'SEATED' THEN
-					COALESCE((
-						SELECT COUNT(*)
-						FROM seats s
-						INNER JOIN seat_rows sr ON sr.id = s.row_id
-						INNER JOIN seat_sections ss ON ss.id = sr.section_id
-						INNER JOIN seat_layouts sl ON sl.id = ss.seat_layout_id
-						WHERE sl.event_id = e.id AND s.status != 'DISABLED'
-					), 0)
-					-
-					COALESCE((
-						SELECT COUNT(*)
-						FROM seats s
-						INNER JOIN seat_rows sr ON sr.id = s.row_id
-						INNER JOIN seat_sections ss ON ss.id = sr.section_id
-						INNER JOIN seat_layouts sl ON sl.id = ss.seat_layout_id
-						WHERE sl.event_id = e.id AND s.status = 'AVAILABLE'
-					), 0)
-				ELSE
-					COALESCE((
-						SELECT SUM(tt.total_quantity)
-						FROM ticket_types tt
-						WHERE tt.event_id = e.id
-					), 0)
-					-
-					COALESCE((
-						SELECT SUM(tt.available_quantity)
-						FROM ticket_types tt
-						WHERE tt.event_id = e.id
-					), 0)
-			END AS tickets_sold,
+			COALESCE((
+				SELECT SUM(%s)
+				FROM bookings b
+				WHERE b.event_id = e.id
+				  AND b.deleted_at IS NULL
+			), 0) AS tickets_sold,
 
 			e.created_at,
 			e.updated_at
-		`).
+		`, authoritativeActiveTicketsForBookingExprSQL)).
 		Joins("INNER JOIN categories AS c ON c.id = e.category_id").
 		Joins("LEFT JOIN venues AS v ON v.id = e.venue_id::uuid").
 		// Joins("LEFT JOIN venues AS v ON v.id = e.venue_id").
@@ -675,7 +650,7 @@ func (r *EventRepository) FindAllEvents(
 	}
 
 	listQuery := r.db.Table("events AS e").
-		Select(`
+		Select(fmt.Sprintf(`
 			e.id,
 			e.organizer_id,
 			COALESCE(op.business_name, '') AS organizer_business_name,
@@ -739,42 +714,16 @@ func (r *EventRepository) FindAllEvents(
 				), 0)
 			END AS tickets_available,
 
-			CASE
-				WHEN eset.seat_layout_type = 'SEATED' THEN
-					COALESCE((
-						SELECT COUNT(*)
-						FROM seats s
-						INNER JOIN seat_rows sr ON sr.id = s.row_id
-						INNER JOIN seat_sections ss ON ss.id = sr.section_id
-						INNER JOIN seat_layouts sl ON sl.id = ss.seat_layout_id
-						WHERE sl.event_id = e.id AND s.status != 'DISABLED'
-					), 0)
-					-
-					COALESCE((
-						SELECT COUNT(*)
-						FROM seats s
-						INNER JOIN seat_rows sr ON sr.id = s.row_id
-						INNER JOIN seat_sections ss ON ss.id = sr.section_id
-						INNER JOIN seat_layouts sl ON sl.id = ss.seat_layout_id
-						WHERE sl.event_id = e.id AND s.status = 'AVAILABLE'
-					), 0)
-				ELSE
-					COALESCE((
-						SELECT SUM(tt.total_quantity)
-						FROM ticket_types tt
-						WHERE tt.event_id = e.id
-					), 0)
-					-
-					COALESCE((
-						SELECT SUM(tt.available_quantity)
-						FROM ticket_types tt
-						WHERE tt.event_id = e.id
-					), 0)
-			END AS tickets_sold,
+			COALESCE((
+				SELECT SUM(%s)
+				FROM bookings b
+				WHERE b.event_id = e.id
+				  AND b.deleted_at IS NULL
+			), 0) AS tickets_sold,
 
 			e.created_at,
 			e.updated_at
-		`).
+		`, authoritativeActiveTicketsForBookingExprSQL)).
 		Joins("LEFT JOIN organizer_profiles AS op ON op.organizer_id = e.organizer_id").
 		Joins("LEFT JOIN organizers AS o ON o.id = e.organizer_id").
 		Joins("LEFT JOIN users AS u ON u.id = o.user_id").

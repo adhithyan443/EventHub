@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useParams, useNavigate, useLocation, Link } from "react-router-dom";
 
@@ -20,6 +20,7 @@ import {
   publishOrganizerEvent,
 } from "../../api/organizerApi";
 import { getOrganizerEventPaymentSummaries } from "../../api/organizerPaymentApi";
+import { findEventPaymentSummaryById } from "../../utils/paymentSummary";
 
 import notify from "../../utils/toast";
 import DeleteEventConfirmationModal from "../../components/organizer/events/DeleteEventConfirmationModal";
@@ -34,9 +35,12 @@ export default function EventDetailsPage() {
 
   const [event, setEvent] = useState(null);
   const [paymentSummary, setPaymentSummary] = useState(null);
+  const [paymentSummaryError, setPaymentSummaryError] = useState(null);
   const [loadingPaymentSummary, setLoadingPaymentSummary] = useState(
     Boolean(eventId)
   );
+  const isMountedRef = useRef(true);
+  const paymentSummaryRequestIdRef = useRef(0);
 
   const [loading, setLoading] = useState(Boolean(eventId));
   const [error, setError] = useState(
@@ -130,16 +134,58 @@ export default function EventDetailsPage() {
     }
   };
 
+  const fetchPaymentSummary = useCallback(async () => {
+    if (!eventId) return;
+    const requestId = ++paymentSummaryRequestIdRef.current;
+    const targetEventId = eventId;
+    const isCurrent = () =>
+      isMountedRef.current && paymentSummaryRequestIdRef.current === requestId;
+
+    setLoadingPaymentSummary(true);
+    setPaymentSummaryError(null);
+
+    try {
+      const response = await getOrganizerEventPaymentSummaries({
+        eventId: targetEventId,
+      });
+      if (!isCurrent()) return;
+      if (response?.success === false) {
+        throw new Error(
+          response?.message ||
+            response?.error ||
+            "Unable to load financial summary for this event."
+        );
+      }
+      const match = findEventPaymentSummaryById(response, targetEventId);
+      setPaymentSummary(match);
+      setPaymentSummaryError(null);
+    } catch (err) {
+      if (!isCurrent()) return;
+      console.error("Failed to fetch event payment summary:", err);
+      setPaymentSummary(null);
+      setPaymentSummaryError(
+        err?.response?.data?.message ||
+          err?.response?.data?.error ||
+          err?.message ||
+          "Unable to load financial summary for this event."
+      );
+    } finally {
+      if (isCurrent()) {
+        setLoadingPaymentSummary(false);
+      }
+    }
+  }, [eventId]);
+
   useEffect(() => {
-    let isMounted = true;
+    isMountedRef.current = true;
+    let isActiveEffect = true;
     if (eventId) {
       const timer = setTimeout(() => {
-        setLoadingPaymentSummary(true);
         setPaymentSummary(null);
 
         getOrganizerEventById(eventId)
           .then((response) => {
-            if (!isMounted) return;
+            if (!isActiveEffect) return;
             if (!response?.success || !response?.data) {
               throw new Error("Unable to load event details.");
             }
@@ -147,7 +193,7 @@ export default function EventDetailsPage() {
             setLoading(false);
           })
           .catch((err) => {
-            if (!isMounted) return;
+            if (!isActiveEffect) return;
             console.error("Failed to fetch organizer event details:", err);
             setError(
               err?.response?.data?.message ||
@@ -158,38 +204,22 @@ export default function EventDetailsPage() {
             setLoading(false);
           });
 
-        getOrganizerEventPaymentSummaries({ eventId })
-          .then((data) => {
-            if (!isMounted) return;
-            const summaries = Array.isArray(data?.summaries)
-              ? data.summaries
-              : Array.isArray(data)
-              ? data
-              : [];
-            const match =
-              summaries.find((s) => String(s.event_id) === String(eventId)) ||
-              summaries[0] ||
-              null;
-            setPaymentSummary(match);
-            setLoadingPaymentSummary(false);
-          })
-          .catch((err) => {
-            if (!isMounted) return;
-            console.error("Failed to fetch event payment summary:", err);
-            setPaymentSummary(null);
-            setLoadingPaymentSummary(false);
-          });
+        fetchPaymentSummary();
       }, 0);
 
       return () => {
-        isMounted = false;
+        isActiveEffect = false;
+        isMountedRef.current = false;
+        paymentSummaryRequestIdRef.current += 1;
         clearTimeout(timer);
       };
     }
     return () => {
-      isMounted = false;
+      isActiveEffect = false;
+      isMountedRef.current = false;
+      paymentSummaryRequestIdRef.current += 1;
     };
-  }, [eventId]);
+  }, [eventId, fetchPaymentSummary]);
 
   const handlePublishConfirm = async () => {
     if (!eventId || isPublishing) return;
@@ -448,6 +478,8 @@ export default function EventDetailsPage() {
         event={event}
         paymentSummary={paymentSummary}
         loadingPaymentSummary={loadingPaymentSummary}
+        paymentSummaryError={paymentSummaryError}
+        onRetryPaymentSummary={() => fetchPaymentSummary()}
         rightColumnExtra={
           <div className="bg-white border border-[#bcc9c6] rounded-xl p-5 sm:p-6 shadow-2xs flex flex-col gap-3">
             <h3 className="text-base font-bold text-[#141b2b] pb-2 border-b border-[#bcc9c6]/40">

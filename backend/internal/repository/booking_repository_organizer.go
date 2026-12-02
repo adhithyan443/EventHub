@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -182,12 +183,37 @@ func matchesBookingRefundFilter(
 // computeAuthoritativeBookingCapture determines the legitimate successful capture amount for a booking,
 // prioritizing the primary successful captured payment and avoiding double-counting duplicate payment attempts.
 func computeAuthoritativeBookingCapture(paymentRows []paymentSummaryRow) decimal.Decimal {
+	_, gross := computeAuthoritativePrimaryPayment(paymentRows)
+	return gross
+}
+
+// computeAuthoritativePrimaryPayment identifies the single primary eligible SUCCESS payment ID
+// and its captured amount from pre-ordered payment rows.
+func computeAuthoritativePrimaryPayment(paymentRows []paymentSummaryRow) (string, decimal.Decimal) {
 	for i := range paymentRows {
 		if paymentRows[i].Status == "SUCCESS" && paymentRows[i].PaidAt != nil {
-			return paymentRows[i].Amount
+			return paymentRows[i].ID, paymentRows[i].Amount
 		}
 	}
-	return decimal.Zero
+	return "", decimal.Zero
+}
+
+// computeAuthoritativeBookingFinancials calculates eligible captured revenue, eligible refunds
+// (excluding refunds against REFUND_REQUIRED duplicate/escrow captures), and net captured revenue.
+func computeAuthoritativeBookingFinancials(
+	paymentRows []paymentSummaryRow,
+	refundRows []refundSummaryRow,
+) (grossCaptured, eligibleRefunded, netCaptured decimal.Decimal) {
+	primaryPaymentID, grossCaptured := computeAuthoritativePrimaryPayment(paymentRows)
+	if primaryPaymentID != "" {
+		for i := range refundRows {
+			if refundRows[i].Status == "SUCCESS" && refundRows[i].PaymentID.String() == primaryPaymentID {
+				eligibleRefunded = eligibleRefunded.Add(refundRows[i].Amount)
+			}
+		}
+	}
+	netCaptured = computeOrganizerNetCaptured(grossCaptured, eligibleRefunded)
+	return grossCaptured, eligibleRefunded, netCaptured
 }
 
 func (r *bookingRepository) buildOrganizerBookingBaseQuery(
@@ -197,7 +223,8 @@ func (r *bookingRepository) buildOrganizerBookingBaseQuery(
 	query := r.db.WithContext(ctx).Table("bookings AS b").
 		Joins("JOIN events AS e ON e.id = b.event_id").
 		Joins("LEFT JOIN users AS u ON u.id = b.user_id").
-		Where("e.organizer_id = ?", filter.OrganizerID)
+		Where("e.organizer_id = ?", filter.OrganizerID).
+		Where("b.deleted_at IS NULL")
 
 	if filter.EventID != nil && *filter.EventID != uuid.Nil {
 		query = query.Where("b.event_id = ?", *filter.EventID)
@@ -452,40 +479,21 @@ func (r *bookingRepository) GetOrganizerBookingStats(
 	}
 
 	// Authoritative gross captured amount uses the primary successful payment capture per booking,
-	// strictly preventing duplicate payment attempts from double-counting captured revenue.
-	statsSelectClause := `
+	// and refunds are scoped strictly to that primary payment so REFUND_REQUIRED refunds never
+	// deduct from eligible organizer revenue.
+	statsSelectClause := fmt.Sprintf(`
 		COUNT(b.id) AS total_bookings,
 		COUNT(CASE WHEN b.status = 'CONFIRMED' THEN 1 END) AS confirmed_bookings,
 		COUNT(CASE WHEN b.status = 'CANCELLED' THEN 1 END) AS cancelled_bookings,
 		COUNT(CASE WHEN b.status = 'PARTIALLY_CANCELLED' THEN 1 END) AS partially_cancelled_bookings,
-		COALESCE(SUM(
-			CASE 
-				WHEN b.status IN ('CONFIRMED', 'PARTIALLY_CANCELLED') 
-				THEN 
-					CASE 
-						WHEN EXISTS (SELECT 1 FROM tickets t WHERE t.booking_id = b.id)
-						THEN (SELECT COUNT(t.id) FROM tickets t WHERE t.booking_id = b.id AND t.status IN ('VALID', 'USED'))
-						ELSE (SELECT COALESCE(SUM(bi.quantity), 0) FROM booking_items bi WHERE bi.booking_id = b.id)
-					END
-				ELSE 0 
-			END
-		), 0) AS total_tickets_sold,
-		COALESCE(SUM((
-			SELECT p.amount
-			FROM payments p
-			WHERE p.booking_id = b.id
-			  AND p.status = 'SUCCESS'
-			  AND p.paid_at IS NOT NULL
-			ORDER BY p.paid_at DESC NULLS LAST, p.created_at DESC, p.id DESC
-			LIMIT 1
-		)), 0) AS gross_captured_amount,
-		COALESCE(SUM((
-			SELECT COALESCE(SUM(r.amount), 0)
-			FROM refunds r
-			WHERE r.booking_id = b.id
-			  AND r.status = 'SUCCESS'
-		)), 0) AS total_refunded_amount
-	`
+		COALESCE(SUM(%s), 0) AS total_tickets_sold,
+		COALESCE(SUM(%s), 0) AS gross_captured_amount,
+		COALESCE(SUM(%s), 0) AS total_refunded_amount
+	`,
+		authoritativeActiveTicketsForBookingExprSQL,
+		primaryCapturedPaymentAmountExprSQL,
+		eligibleBookingRefundedAmountExprSQL,
+	)
 
 	var row organizerBookingStatsRow
 	err := r.buildOrganizerBookingBaseQuery(ctx, filter).
@@ -708,9 +716,6 @@ func (r *bookingRepository) FindOrganizerBookingDetail(
 		}
 	}
 
-	// Authoritative captured payment for this booking (prevents duplicate capture double-counting)
-	successfulCapturedAmount := computeAuthoritativeBookingCapture(paymentRows)
-
 	// 4. Load Refunds
 	refundsQuery := `
 		SELECT 
@@ -735,12 +740,10 @@ func (r *bookingRepository) FindOrganizerBookingDetail(
 		return nil, err
 	}
 
-	totalRefundedAmount := decimal.Zero
+	successfulCapturedAmount, totalRefundedAmount, netCapturedAfterRefunds := computeAuthoritativeBookingFinancials(paymentRows, refundRows)
+
 	refunds := make([]domain.OrganizerRefundSummary, len(refundRows))
 	for i, rr := range refundRows {
-		if rr.Status == "SUCCESS" {
-			totalRefundedAmount = totalRefundedAmount.Add(rr.Amount)
-		}
 		refunds[i] = domain.OrganizerRefundSummary{
 			ID:              rr.ID,
 			PaymentID:       rr.PaymentID,
@@ -752,8 +755,6 @@ func (r *bookingRepository) FindOrganizerBookingDetail(
 			ProcessedAt:     rr.ProcessedAt,
 		}
 	}
-
-	netCapturedAfterRefunds := computeOrganizerNetCaptured(successfulCapturedAmount, totalRefundedAmount)
 
 	detail := &domain.OrganizerBookingDetail{
 		ID:            bRow.ID,

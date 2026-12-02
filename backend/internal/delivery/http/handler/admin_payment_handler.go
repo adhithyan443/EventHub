@@ -180,11 +180,11 @@ func (h *AdminPaymentHandler) GetEventPaymentSummaries(ctx *gin.Context) {
 
 	result, err := h.adminPaymentUsecase.GetEventPaymentSummaries(ctx.Request.Context(), filter)
 	if err != nil {
-		h.logger.ErrorContext(ctx.Request.Context(), "admin_get_event_payment_summaries_failed", slog.Any("error", err))
 		if errors.Is(err, payment.ErrInvalidDateRange) {
 			ctx.Error(appErrors.NewValidationError(err.Error()))
 			return
 		}
+		h.logger.ErrorContext(ctx.Request.Context(), "admin_get_event_payment_summaries_failed", slog.Any("error", err))
 		ctx.Error(appErrors.NewInternalError("internal server error"))
 		return
 	}

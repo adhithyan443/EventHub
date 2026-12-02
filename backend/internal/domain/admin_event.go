@@ -74,11 +74,16 @@ type AdminEventList struct {
 }
 
 type AdminEventBookingStats struct {
-	TotalBookings     int64           `json:"total_bookings"`
-	ConfirmedBookings int64           `json:"confirmed_bookings"`
-	CancelledBookings int64           `json:"cancelled_bookings"`
-	TicketsSold       int64           `json:"tickets_sold"`
-	TotalRevenue      decimal.Decimal `json:"total_revenue"`
+	TotalBookings             int64           `json:"total_bookings"`
+	ConfirmedBookings         int64           `json:"confirmed_bookings"`
+	CancelledBookings         int64           `json:"cancelled_bookings"`
+	TicketsSold               int64           `json:"tickets_sold"`
+	TotalRevenue              decimal.Decimal `json:"total_revenue"`
+	GrossCapturedRevenue      decimal.Decimal `json:"gross_captured_revenue"`
+	TotalRefundedAmount       decimal.Decimal `json:"total_refunded_amount"`
+	NetCapturedRevenue        decimal.Decimal `json:"net_captured_revenue"`
+	ExceptionalCapturedAmount decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount decimal.Decimal `json:"exceptional_refunded_amount"`
 }
 
 type AdminEventOrganizerDetails struct {

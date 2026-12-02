@@ -1608,11 +1608,16 @@ type EventDetailsSeat struct {
 }
 
 type EventDetailsStatistics struct {
-	TicketsSold    int
-	TicketCapacity int
-	PercentageSold int
-	Revenue        decimal.Decimal
-	IsMock         bool
+	TicketsSold               int
+	TicketCapacity            int
+	PercentageSold            int
+	Revenue                   decimal.Decimal
+	GrossCapturedRevenue      decimal.Decimal
+	TotalRefundedAmount       decimal.Decimal
+	NetCapturedRevenue        decimal.Decimal
+	ExceptionalCapturedAmount decimal.Decimal
+	ExceptionalRefundedAmount decimal.Decimal
+	IsMock                    bool
 }
 
 func (u *EventUsecase) GetMyEvents(
@@ -1773,12 +1778,6 @@ func (u *EventUsecase) GetEventDetails(
 					return ErrUnauthorizedOrganizer
 				}
 
-				u.logger.Error(
-					"event_details_organizer_lookup_failed",
-					"user_id", userID,
-					"error", err,
-				)
-
 				return err
 			}
 
@@ -1795,17 +1794,6 @@ func (u *EventUsecase) GetEventDetails(
 
 			event, err := tx.EventRepository().FindByID(eventID)
 			if err != nil {
-				if errors.Is(err, domain.ErrEventNotFound) {
-					return domain.ErrEventNotFound
-				}
-
-				u.logger.Error(
-					"event_details_lookup_failed",
-					"user_id", userID,
-					"event_id", eventID,
-					"error", err,
-				)
-
 				return err
 			}
 
@@ -1843,7 +1831,11 @@ func (u *EventUsecase) GetEventDetails(
 
 			contact, err := tx.EventContactRepository().FindByEventID(eventID)
 			if err != nil {
-				return err
+				if errors.Is(err, domain.ErrEventNotFound) {
+					contact = nil
+				} else {
+					return err
+				}
 			}
 
 			var venue *domain.Venue
@@ -1948,16 +1940,17 @@ func (u *EventUsecase) GetEventDetails(
 				RefundPercentage:          cancellation.RefundPercentage,
 			}
 
-			output.Contact = &EventDetailsContact{
-				ID:      contact.ID,
-				EventID: contact.EventID,
-				Name:    contact.Name,
-				Phone:   contact.Phone,
-				Email:   contact.Email,
+			if contact != nil {
+				output.Contact = &EventDetailsContact{
+					ID:      contact.ID,
+					EventID: contact.EventID,
+					Name:    contact.Name,
+					Phone:   contact.Phone,
+					Email:   contact.Email,
+				}
 			}
 
 			var totalCapacity int
-			var totalSold int
 
 			if setting.SeatLayoutType == SeatLayoutTypeSeated {
 				if seatLayout != nil {
@@ -1992,13 +1985,20 @@ func (u *EventUsecase) GetEventDetails(
 						)
 
 						totalCapacity += stat.TotalCapacity
-						totalSold += stat.SoldQuantity
 					}
 				} else {
 					output.TicketTypes = []EventDetailsTicketType{}
 				}
 			} else {
 				ticketTypes, err := tx.TicketTypeRepository().FindByEventID(
+					ctx,
+					eventID,
+				)
+				if err != nil {
+					return err
+				}
+
+				confirmedTierSold, err := tx.BookingRepository().GetConfirmedSoldByTicketTypeByEventID(
 					ctx,
 					eventID,
 				)
@@ -2013,11 +2013,7 @@ func (u *EventUsecase) GetEventDetails(
 				)
 
 				for _, ticketType := range ticketTypes {
-					sold := ticketType.TotalQuantity - ticketType.AvailableQuantity
-
-					if sold < 0 {
-						sold = 0
-					}
+					sold := confirmedTierSold[ticketType.ID]
 
 					status := "AVAILABLE"
 
@@ -2043,10 +2039,18 @@ func (u *EventUsecase) GetEventDetails(
 					)
 
 					totalCapacity += ticketType.TotalQuantity
-					totalSold += sold
 				}
 			}
 
+			bookingStats, err := tx.BookingRepository().GetBookingStatsByEventID(
+				ctx,
+				eventID,
+			)
+			if err != nil {
+				return err
+			}
+
+			totalSold := int(bookingStats.TicketsSold)
 			percentageSold := 0
 
 			if totalCapacity > 0 {
@@ -2059,16 +2063,17 @@ func (u *EventUsecase) GetEventDetails(
 				)
 			}
 
-			// Booking/payment functionality is not implemented yet.
-			// Revenue is intentionally mocked until the payment module exists.
-			mockRevenue := decimal.NewFromInt(15000)
-
 			output.Statistics = EventDetailsStatistics{
-				TicketsSold:    totalSold,
-				TicketCapacity: totalCapacity,
-				PercentageSold: percentageSold,
-				Revenue:        mockRevenue,
-				IsMock:         true,
+				TicketsSold:               totalSold,
+				TicketCapacity:            totalCapacity,
+				PercentageSold:            percentageSold,
+				Revenue:                   bookingStats.GrossCapturedRevenue,
+				GrossCapturedRevenue:      bookingStats.GrossCapturedRevenue,
+				TotalRefundedAmount:       bookingStats.TotalRefundedAmount,
+				NetCapturedRevenue:        bookingStats.NetCapturedRevenue,
+				ExceptionalCapturedAmount: bookingStats.ExceptionalCapturedAmount,
+				ExceptionalRefundedAmount: bookingStats.ExceptionalRefundedAmount,
+				IsMock:                    false,
 			}
 
 			if setting.SeatLayoutType == SeatLayoutTypeSeated && seatLayout != nil {
@@ -2152,12 +2157,14 @@ func (u *EventUsecase) GetEventDetails(
 	)
 
 	if err != nil {
-		u.logger.Error(
-			"event_details_fetch_failed",
-			"user_id", userID,
-			"event_id", eventID,
-			"error", err,
-		)
+		if !errors.Is(err, ErrUnauthorizedOrganizer) && !errors.Is(err, domain.ErrEventNotFound) {
+			u.logger.Error(
+				"event_details_fetch_failed",
+				"user_id", userID,
+				"event_id", eventID,
+				"error", err,
+			)
+		}
 
 		return nil, err
 	}
@@ -2168,6 +2175,10 @@ func (u *EventUsecase) GetEventDetails(
 		"event_id", eventID,
 		"ticket_type_count", len(output.TicketTypes),
 		"tickets_sold", output.Statistics.TicketsSold,
+		"gross_captured_revenue", output.Statistics.GrossCapturedRevenue.String(),
+		"total_refunded_amount", output.Statistics.TotalRefundedAmount.String(),
+		"net_captured_revenue", output.Statistics.NetCapturedRevenue.String(),
+		"has_contact", output.Contact != nil,
 	)
 
 	return &output, nil

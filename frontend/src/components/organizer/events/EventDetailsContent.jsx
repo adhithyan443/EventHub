@@ -10,6 +10,7 @@ import {
   CheckCircleIcon,
 } from "./OrganizerEventsIcons";
 import { formatCurrency } from "../../../utils/formatters";
+import { resolvePaymentSummaryDisplayState } from "../../../utils/paymentSummary";
 import { ORGANIZER_ROUTES } from "../../../constants/eventConstants";
 
 export default function EventDetailsContent({
@@ -18,6 +19,8 @@ export default function EventDetailsContent({
   rightColumnExtra = null,
   paymentSummary = null,
   loadingPaymentSummary = false,
+  paymentSummaryError = null,
+  onRetryPaymentSummary = null,
 }) {
   const navigate = useNavigate();
   const eventData = event?.Event || {};
@@ -136,6 +139,14 @@ export default function EventDetailsContent({
     return "Non-refundable";
   };
 
+  const paymentDisplay = resolvePaymentSummaryDisplayState({
+    isPreview,
+    loading: loadingPaymentSummary,
+    error: paymentSummaryError,
+    paymentSummary,
+  });
+  const summaryData = paymentDisplay.summary;
+
   const ticketCapacity =
     statistics?.TicketCapacity ??
     ticketTypes.reduce(
@@ -144,8 +155,8 @@ export default function EventDetailsContent({
     );
 
   const ticketsSold =
-    paymentSummary !== null && paymentSummary !== undefined
-      ? Number(paymentSummary.tickets_sold ?? 0)
+    paymentDisplay.status === "ready"
+      ? Number(summaryData?.tickets_sold ?? 0)
       : statistics?.TicketsSold ??
         ticketTypes.reduce(
           (total, ticket) => total + Number(ticket.SoldQuantity || 0),
@@ -204,16 +215,32 @@ export default function EventDetailsContent({
           </div>
 
           <div className="flex flex-col">
-            <span className="text-2xl sm:text-3xl font-bold text-[#141b2b]">
-              {loadingPaymentSummary
+            <span
+              className={`text-2xl sm:text-3xl font-bold ${
+                paymentDisplay.status === "error"
+                  ? "text-[#ba1a1a]"
+                  : "text-[#141b2b]"
+              }`}
+            >
+              {paymentDisplay.status === "loading"
                 ? "—"
-                : formatCurrency(paymentSummary?.gross_captured_amount ?? 0)}
+                : paymentDisplay.status === "error"
+                ? "Unavailable"
+                : formatCurrency(summaryData?.gross_captured_amount ?? 0)}
             </span>
             <span className="text-xs text-[#565e74] mt-0.5">
-              {isPreview
+              {paymentDisplay.status === "preview"
                 ? "Pre-launch estimate"
-                : paymentSummary
-                ? `Net Earnings: ${formatCurrency(paymentSummary.organizer_earnings ?? 0)}`
+                : paymentDisplay.status === "loading"
+                ? "Loading financial summary..."
+                : paymentDisplay.status === "error"
+                ? "Financial summary unavailable"
+                : paymentDisplay.status === "ready"
+                ? `Net Captured: ${formatCurrency(
+                    summaryData?.net_captured_amount ?? 0
+                  )} · Earnings: ${formatCurrency(
+                    summaryData?.organizer_earnings ?? 0
+                  )}`
                 : "No ticket sales recorded yet"}
             </span>
           </div>
@@ -386,90 +413,166 @@ export default function EventDetailsContent({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
-                  <span className="text-xs font-medium text-[#565e74]">
-                    Gross Captured Revenue
-                  </span>
-                  <span className="text-xl font-bold text-[#141b2b] mt-1">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : formatCurrency(
-                          paymentSummary?.gross_captured_amount ?? 0
+              {paymentDisplay.status === "error" ? (
+                <div className="p-4 bg-[#ba1a1a]/5 border border-[#ba1a1a]/30 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-sm font-semibold text-[#ba1a1a]">
+                      Financial metrics unavailable
+                    </span>
+                    <span className="text-xs text-[#565e74]">
+                      {paymentDisplay.error}
+                    </span>
+                  </div>
+                  {typeof onRetryPaymentSummary === "function" && (
+                    <button
+                      type="button"
+                      onClick={onRetryPaymentSummary}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-[#ba1a1a]/40 text-xs font-semibold text-[#ba1a1a] hover:bg-[#ba1a1a]/10 transition-colors self-start sm:self-auto cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-[#565e74]">
+                        Gross Captured Revenue
+                      </span>
+                      <span className="text-xl font-bold text-[#141b2b] mt-1">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : formatCurrency(
+                              summaryData?.gross_captured_amount ?? 0
+                            )}
+                      </span>
+                      <span className="text-[11px] text-[#565e74] mt-1">
+                        Total attendee payments
+                      </span>
+                    </div>
+
+                    <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-[#565e74]">
+                        Total Refunded
+                      </span>
+                      <span className="text-xl font-bold text-purple-700 mt-1">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : formatCurrency(
+                              summaryData?.total_refunded_amount ?? 0
+                            )}
+                      </span>
+                      <span className="text-[11px] text-[#565e74] mt-1">
+                        Successful refunds issued
+                      </span>
+                    </div>
+
+                    <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-[#565e74]">
+                        Net Captured Revenue
+                      </span>
+                      <span className="text-xl font-bold text-[#141b2b] mt-1">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : formatCurrency(
+                              summaryData?.net_captured_amount ?? 0
+                            )}
+                      </span>
+                      <span className="text-[11px] text-[#565e74] mt-1">
+                        Gross captured minus refunds
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-[#565e74]">
+                        Platform Service Fee
+                      </span>
+                      <span className="text-xl font-bold text-[#ba1a1a] mt-1">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : formatCurrency(summaryData?.platform_fees ?? 0)}
+                      </span>
+                      <span className="text-[11px] text-[#565e74] mt-1">
+                        Platform commission
+                      </span>
+                    </div>
+
+                    <div className="p-4 bg-emerald-50/70 border border-emerald-200/60 rounded-lg flex flex-col justify-between">
+                      <span className="text-xs font-medium text-emerald-800">
+                        Organizer Allocated Earnings
+                      </span>
+                      <span className="text-xl font-bold text-emerald-900 mt-1">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : formatCurrency(summaryData?.organizer_earnings ?? 0)}
+                      </span>
+                      <span className="text-[11px] text-emerald-700 mt-1">
+                        Net earnings payable
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 text-xs">
+                    <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
+                      <span className="text-[#565e74] block">Completed Payments</span>
+                      <span className="text-sm font-bold text-[#141b2b]">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : summaryData?.successfully_completed_payments_count ??
+                            0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
+                      <span className="text-[#565e74] block">Pending Payments</span>
+                      <span className="text-sm font-bold text-amber-700">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : summaryData?.pending_payments_count ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
+                      <span className="text-[#565e74] block">Failed Payments</span>
+                      <span className="text-sm font-bold text-red-600">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : summaryData?.failed_payments_count ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
+                      <span className="text-[#565e74] block">Refunded</span>
+                      <span className="text-sm font-bold text-purple-700">
+                        {paymentDisplay.status === "loading"
+                          ? "—"
+                          : summaryData?.payments_with_successful_refunds_count ??
+                            0}
+                      </span>
+                    </div>
+                  </div>
+
+                  {Number(summaryData?.exceptional_captured_amount || 0) > 0 && (
+                    <div className="p-3 rounded-lg bg-[#fff7ed] border border-[#fed7aa] text-xs text-[#9a3412] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <span>
+                        <strong className="font-semibold">
+                          Exceptional Escrow Captures (Refund Required):
+                        </strong>{" "}
+                        {formatCurrency(
+                          summaryData?.exceptional_captured_amount ?? 0
+                        )}{" "}
+                        · Refunded:{" "}
+                        {formatCurrency(
+                          summaryData?.exceptional_refunded_amount ?? 0
                         )}
-                  </span>
-                  <span className="text-[11px] text-[#565e74] mt-1">
-                    Total attendee payments
-                  </span>
-                </div>
-
-                <div className="p-4 bg-[#f9f9ff] border border-[#bcc9c6]/40 rounded-lg flex flex-col justify-between">
-                  <span className="text-xs font-medium text-[#565e74]">
-                    Platform Service Fee
-                  </span>
-                  <span className="text-xl font-bold text-[#ba1a1a] mt-1">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : formatCurrency(paymentSummary?.platform_fees ?? 0)}
-                  </span>
-                  <span className="text-[11px] text-[#565e74] mt-1">
-                    Platform commission
-                  </span>
-                </div>
-
-                <div className="p-4 bg-emerald-50/70 border border-emerald-200/60 rounded-lg flex flex-col justify-between">
-                  <span className="text-xs font-medium text-emerald-800">
-                    Organizer Allocated Earnings
-                  </span>
-                  <span className="text-xl font-bold text-emerald-900 mt-1">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : formatCurrency(
-                          paymentSummary?.organizer_earnings ?? 0
-                        )}
-                  </span>
-                  <span className="text-[11px] text-emerald-700 mt-1">
-                    Net earnings payable
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 text-xs">
-                <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
-                  <span className="text-[#565e74] block">Completed Payments</span>
-                  <span className="text-sm font-bold text-[#141b2b]">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : paymentSummary?.successfully_completed_payments_count ??
-                        0}
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
-                  <span className="text-[#565e74] block">Pending Payments</span>
-                  <span className="text-sm font-bold text-amber-700">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : paymentSummary?.pending_payments_count ?? 0}
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
-                  <span className="text-[#565e74] block">Failed Payments</span>
-                  <span className="text-sm font-bold text-red-600">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : paymentSummary?.failed_payments_count ?? 0}
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-lg border border-[#bcc9c6]/30 bg-white">
-                  <span className="text-[#565e74] block">Refunded</span>
-                  <span className="text-sm font-bold text-purple-700">
-                    {loadingPaymentSummary
-                      ? "—"
-                      : paymentSummary?.payments_with_successful_refunds_count ??
-                        0}
-                  </span>
-                </div>
-              </div>
+                      </span>
+                      <span className="text-[11px]">
+                        Tracked separately from organizer-eligible revenue
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 

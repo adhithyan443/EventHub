@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -74,7 +75,8 @@ func (r *bookingRepository) buildAdminBookingBaseQuery(
 		Joins("LEFT JOIN users AS u ON u.id = b.user_id").
 		Joins("LEFT JOIN organizers AS o ON o.id = e.organizer_id").
 		Joins("LEFT JOIN organizer_profiles AS op ON op.organizer_id = o.id").
-		Joins("LEFT JOIN users AS ou ON ou.id = o.user_id")
+		Joins("LEFT JOIN users AS ou ON ou.id = o.user_id").
+		Where("b.deleted_at IS NULL")
 
 	if filter.OrganizerID != nil && *filter.OrganizerID != uuid.Nil {
 		query = query.Where("e.organizer_id = ?", *filter.OrganizerID)
@@ -330,39 +332,19 @@ func (r *bookingRepository) GetAdminBookingStats(
 	ctx context.Context,
 	filter domain.AdminBookingFilter,
 ) (*domain.AdminBookingStats, error) {
-	statsSelectClause := `
+	statsSelectClause := fmt.Sprintf(`
 		COUNT(b.id) AS total_bookings,
 		COUNT(CASE WHEN b.status = 'CONFIRMED' THEN 1 END) AS confirmed_bookings,
 		COUNT(CASE WHEN b.status = 'CANCELLED' THEN 1 END) AS cancelled_bookings,
 		COUNT(CASE WHEN b.status = 'PARTIALLY_CANCELLED' THEN 1 END) AS partially_cancelled_bookings,
-		COALESCE(SUM(
-			CASE 
-				WHEN b.status IN ('CONFIRMED', 'PARTIALLY_CANCELLED') 
-				THEN 
-					CASE 
-						WHEN EXISTS (SELECT 1 FROM tickets t WHERE t.booking_id = b.id)
-						THEN (SELECT COUNT(t.id) FROM tickets t WHERE t.booking_id = b.id AND t.status IN ('VALID', 'USED'))
-						ELSE (SELECT COALESCE(SUM(bi.quantity), 0) FROM booking_items bi WHERE bi.booking_id = b.id)
-					END
-				ELSE 0 
-			END
-		), 0) AS total_tickets_sold,
-		COALESCE(SUM((
-			SELECT p.amount
-			FROM payments p
-			WHERE p.booking_id = b.id
-			  AND p.status = 'SUCCESS'
-			  AND p.paid_at IS NOT NULL
-			ORDER BY p.paid_at DESC NULLS LAST, p.created_at DESC, p.id DESC
-			LIMIT 1
-		)), 0) AS gross_captured_amount,
-		COALESCE(SUM((
-			SELECT COALESCE(SUM(r.amount), 0)
-			FROM refunds r
-			WHERE r.booking_id = b.id
-			  AND r.status = 'SUCCESS'
-		)), 0) AS total_refunded_amount
-	`
+		COALESCE(SUM(%s), 0) AS total_tickets_sold,
+		COALESCE(SUM(%s), 0) AS gross_captured_amount,
+		COALESCE(SUM(%s), 0) AS total_refunded_amount
+	`,
+		authoritativeActiveTicketsForBookingExprSQL,
+		primaryCapturedPaymentAmountExprSQL,
+		eligibleBookingRefundedAmountExprSQL,
+	)
 
 	var row organizerBookingStatsRow
 	err := r.buildAdminBookingBaseQuery(ctx, filter).
@@ -585,8 +567,6 @@ func (r *bookingRepository) FindAdminBookingDetail(
 		}
 	}
 
-	successfulCapturedAmount := computeAuthoritativeBookingCapture(paymentRows)
-
 	// 4. Refunds
 	refundsQuery := `
 		SELECT 
@@ -611,12 +591,10 @@ func (r *bookingRepository) FindAdminBookingDetail(
 		return nil, err
 	}
 
-	totalRefundedAmount := decimal.Zero
+	successfulCapturedAmount, totalRefundedAmount, netCapturedAfterRefunds := computeAuthoritativeBookingFinancials(paymentRows, refundRows)
+
 	refunds := make([]domain.OrganizerRefundSummary, len(refundRows))
 	for i, rr := range refundRows {
-		if rr.Status == "SUCCESS" {
-			totalRefundedAmount = totalRefundedAmount.Add(rr.Amount)
-		}
 		refunds[i] = domain.OrganizerRefundSummary{
 			ID:              rr.ID,
 			PaymentID:       rr.PaymentID,
@@ -628,8 +606,6 @@ func (r *bookingRepository) FindAdminBookingDetail(
 			ProcessedAt:     rr.ProcessedAt,
 		}
 	}
-
-	netCapturedAfterRefunds := computeOrganizerNetCaptured(successfulCapturedAmount, totalRefundedAmount)
 
 	detail := &domain.AdminBookingDetail{
 		ID:            bRow.ID,

@@ -169,6 +169,11 @@ type BookingRepository interface {
 		eventID uuid.UUID,
 	) (AdminEventBookingStats, error)
 
+	GetConfirmedSoldByTicketTypeByEventID(
+		ctx context.Context,
+		eventID uuid.UUID,
+	) (map[uuid.UUID]int, error)
+
 	FindOrganizerBookings(
 		ctx context.Context,
 		filter OrganizerBookingFilter,

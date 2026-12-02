@@ -406,11 +406,13 @@ func (r *paymentRepository) FindAdminPayments(
 }
 
 type adminOverallPaymentSummaryRow struct {
-	TotalEvents              int64           `gorm:"column:total_events"`
-	GrossCapturedAmount      decimal.Decimal `gorm:"column:gross_captured_amount"`
-	TotalRefundedAmount      decimal.Decimal `gorm:"column:total_refunded_amount"`
-	RefundRequiredCount      int64           `gorm:"column:refund_required_count"`
-	UnallocatedCapturedCount int64           `gorm:"column:unallocated_captured_count"`
+	TotalEvents               int64           `gorm:"column:total_events"`
+	GrossCapturedAmount       decimal.Decimal `gorm:"column:gross_captured_amount"`
+	TotalRefundedAmount       decimal.Decimal `gorm:"column:total_refunded_amount"`
+	ExceptionalCapturedAmount decimal.Decimal `gorm:"column:exceptional_captured_amount"`
+	ExceptionalRefundedAmount decimal.Decimal `gorm:"column:exceptional_refunded_amount"`
+	RefundRequiredCount       int64           `gorm:"column:refund_required_count"`
+	UnallocatedCapturedCount  int64           `gorm:"column:unallocated_captured_count"`
 }
 
 type adminEventPaymentSummaryRow struct {
@@ -422,6 +424,8 @@ type adminEventPaymentSummaryRow struct {
 	SuccessfullyCompletedPaymentsCount int64           `gorm:"column:successfully_completed_payments_count"`
 	GrossCapturedAmount                decimal.Decimal `gorm:"column:gross_captured_amount"`
 	TotalRefundedAmount                decimal.Decimal `gorm:"column:total_refunded_amount"`
+	ExceptionalCapturedAmount          decimal.Decimal `gorm:"column:exceptional_captured_amount"`
+	ExceptionalRefundedAmount          decimal.Decimal `gorm:"column:exceptional_refunded_amount"`
 	PendingPaymentsCount               int64           `gorm:"column:pending_payments_count"`
 	FailedPaymentsCount                int64           `gorm:"column:failed_payments_count"`
 	RefundRequiredCount                int64           `gorm:"column:refund_required_count"`
@@ -436,7 +440,7 @@ func (r *paymentRepository) buildAdminEventSummaryBaseQuery(
 	query := r.db.WithContext(ctx).Table("events AS e").
 		Joins("JOIN organizers AS o ON o.id = e.organizer_id").
 		Joins("LEFT JOIN organizer_profiles AS op ON op.organizer_id = o.id").
-		Joins("JOIN bookings AS b ON b.event_id = e.id").
+		Joins("JOIN bookings AS b ON b.event_id = e.id AND b.deleted_at IS NULL").
 		Joins("JOIN payments AS p ON p.booking_id = b.id")
 
 	if filter.From != nil {
@@ -494,30 +498,28 @@ func (r *paymentRepository) GetEventPaymentSummaries(
 	allocationExpr := buildAllocationStatusExpression()
 
 	// Query A: Overall Summary across all matching events (independent of pagination)
+	// Eligible gross and refunds use the shared primaryCapturedPaymentCondition;
+	// REFUND_REQUIRED captures and their refunds are tracked separately for reconciliation.
 	overallSelectClause := fmt.Sprintf(`
 		COUNT(DISTINCT e.id) AS total_events,
-		COALESCE(SUM(CASE WHEN (p.transaction_id IS NOT NULL AND p.paid_at IS NOT NULL) THEN p.amount ELSE 0 END), 0) AS gross_captured_amount,
-		COALESCE(SUM((
-			SELECT COALESCE(SUM(r.amount), 0) 
-			FROM refunds r 
-			WHERE r.payment_id = p.id 
-			  AND r.status = 'SUCCESS'
-		)), 0) AS total_refunded_amount,
-		COUNT(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.amount > COALESCE((
-			SELECT SUM(r.amount) 
-			FROM refunds r 
-			WHERE r.payment_id = p.id 
-			  AND r.status = 'SUCCESS' 
-			  AND r.gateway_refund_id IS NOT NULL 
-			  AND r.processed_at IS NOT NULL
-		), 0) THEN 1 END) AS refund_required_count,
+		COALESCE(SUM(CASE WHEN %s THEN p.amount ELSE 0 END), 0) AS gross_captured_amount,
+		COALESCE(SUM(CASE WHEN %s THEN %s ELSE 0 END), 0) AS total_refunded_amount,
+		COALESCE(SUM(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.paid_at IS NOT NULL THEN p.amount ELSE 0 END), 0) AS exceptional_captured_amount,
+		COALESCE(SUM(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.paid_at IS NOT NULL THEN %s ELSE 0 END), 0) AS exceptional_refunded_amount,
+		COUNT(CASE WHEN %s THEN 1 END) AS refund_required_count,
 		COUNT(CASE WHEN (%s) = 'UNALLOCATED' THEN 1 END) AS unallocated_captured_count
-	`, allocationExpr)
+	`,
+		primaryCapturedPaymentCondition,
+		primaryCapturedPaymentCondition,
+		paymentScopedSuccessfulRefundedExprSQL,
+		paymentScopedSuccessfulRefundedExprSQL,
+		refundRequiredPendingConditionSQL,
+		allocationExpr,
+	)
 
 	var overallRow adminOverallPaymentSummaryRow
 	overallQuery := r.buildAdminEventSummaryBaseQuery(ctx, filter)
 	if err := overallQuery.Select(overallSelectClause).Scan(&overallRow).Error; err != nil {
-		r.logger.ErrorContext(ctx, "failed to query overall admin payment summary", slog.Any("error", err))
 		return nil, err
 	}
 
@@ -527,19 +529,18 @@ func (r *paymentRepository) GetEventPaymentSummaries(
 		totalPages = int((totalRecords + int64(limit) - 1) / int64(limit))
 	}
 
-	netCapturedOverall := overallRow.GrossCapturedAmount.Sub(overallRow.TotalRefundedAmount)
-	if netCapturedOverall.IsNegative() {
-		netCapturedOverall = decimal.Zero
-	}
+	netCapturedOverall := computeOrganizerNetCaptured(overallRow.GrossCapturedAmount, overallRow.TotalRefundedAmount)
 
 	overallSummary := domain.AdminOverallPaymentSummary{
-		TotalEvents:              overallRow.TotalEvents,
-		GrossCapturedAmount:      overallRow.GrossCapturedAmount,
-		TotalRefundedAmount:      overallRow.TotalRefundedAmount,
-		NetCapturedAmount:        netCapturedOverall,
-		Currency:                 finance.CurrencyINR,
-		RefundRequiredCount:      overallRow.RefundRequiredCount,
-		UnallocatedCapturedCount: overallRow.UnallocatedCapturedCount,
+		TotalEvents:               overallRow.TotalEvents,
+		GrossCapturedAmount:       overallRow.GrossCapturedAmount,
+		TotalRefundedAmount:       overallRow.TotalRefundedAmount,
+		NetCapturedAmount:         netCapturedOverall,
+		ExceptionalCapturedAmount: overallRow.ExceptionalCapturedAmount,
+		ExceptionalRefundedAmount: overallRow.ExceptionalRefundedAmount,
+		Currency:                  finance.CurrencyINR,
+		RefundRequiredCount:       overallRow.RefundRequiredCount,
+		UnallocatedCapturedCount:  overallRow.UnallocatedCapturedCount,
 	}
 
 	// Early return if no events matched or offset exceeds totalRecords
@@ -561,34 +562,26 @@ func (r *paymentRepository) GetEventPaymentSummaries(
 		o.id AS organizer_id,
 		COALESCE(op.business_name, '') AS organizer_business_name,
 		COUNT(p.id) AS total_payments_count,
-		COUNT(CASE WHEN p.status = 'SUCCESS' AND b.status = 'CONFIRMED' THEN 1 END) AS successfully_completed_payments_count,
-		COALESCE(SUM(CASE WHEN (p.transaction_id IS NOT NULL AND p.paid_at IS NOT NULL) THEN p.amount ELSE 0 END), 0) AS gross_captured_amount,
-		COALESCE(SUM((
-			SELECT COALESCE(SUM(r.amount), 0) 
-			FROM refunds r 
-			WHERE r.payment_id = p.id 
-			  AND r.status = 'SUCCESS'
-		)), 0) AS total_refunded_amount,
+		COUNT(CASE WHEN %s THEN 1 END) AS successfully_completed_payments_count,
+		COALESCE(SUM(CASE WHEN %s THEN p.amount ELSE 0 END), 0) AS gross_captured_amount,
+		COALESCE(SUM(CASE WHEN %s THEN %s ELSE 0 END), 0) AS total_refunded_amount,
+		COALESCE(SUM(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.paid_at IS NOT NULL THEN p.amount ELSE 0 END), 0) AS exceptional_captured_amount,
+		COALESCE(SUM(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.paid_at IS NOT NULL THEN %s ELSE 0 END), 0) AS exceptional_refunded_amount,
 		COUNT(CASE WHEN p.status = 'PENDING' THEN 1 END) AS pending_payments_count,
 		COUNT(CASE WHEN p.status = 'FAILED' THEN 1 END) AS failed_payments_count,
-		COUNT(CASE WHEN p.status = 'REFUND_REQUIRED' AND p.amount > COALESCE((
-			SELECT SUM(r.amount) 
-			FROM refunds r 
-			WHERE r.payment_id = p.id 
-			  AND r.status = 'SUCCESS' 
-			  AND r.gateway_refund_id IS NOT NULL 
-			  AND r.processed_at IS NOT NULL
-		), 0) THEN 1 END) AS refund_required_count,
-		COUNT(CASE WHEN EXISTS (
-			SELECT 1 
-			FROM refunds r 
-			WHERE r.payment_id = p.id 
-			  AND r.status = 'SUCCESS' 
-			  AND r.gateway_refund_id IS NOT NULL 
-			  AND r.processed_at IS NOT NULL
-		) THEN 1 END) AS payments_with_successful_refunds_count,
+		COUNT(CASE WHEN %s THEN 1 END) AS refund_required_count,
+		COUNT(CASE WHEN %s THEN 1 END) AS payments_with_successful_refunds_count,
 		COUNT(CASE WHEN (%s) = 'UNALLOCATED' THEN 1 END) AS unallocated_captured_count
-	`, allocationExpr)
+	`,
+		primarySuccessfulPaymentCondition,
+		primaryCapturedPaymentCondition,
+		primaryCapturedPaymentCondition,
+		paymentScopedSuccessfulRefundedExprSQL,
+		paymentScopedSuccessfulRefundedExprSQL,
+		refundRequiredPendingConditionSQL,
+		paymentSuccessfulRefundExistsSQL,
+		allocationExpr,
+	)
 
 	var eventRows []adminEventPaymentSummaryRow
 	eventQuery := r.buildAdminEventSummaryBaseQuery(ctx, filter)
@@ -598,16 +591,12 @@ func (r *paymentRepository) GetEventPaymentSummaries(
 		Limit(limit).
 		Offset(offset).
 		Scan(&eventRows).Error; err != nil {
-		r.logger.ErrorContext(ctx, "failed to query admin event payment summaries", slog.Any("error", err))
 		return nil, err
 	}
 
 	summaries := make([]domain.AdminEventPaymentSummary, 0, len(eventRows))
 	for _, row := range eventRows {
-		netCaptured := row.GrossCapturedAmount.Sub(row.TotalRefundedAmount)
-		if netCaptured.IsNegative() {
-			netCaptured = decimal.Zero
-		}
+		netCaptured := computeOrganizerNetCaptured(row.GrossCapturedAmount, row.TotalRefundedAmount)
 		item := domain.AdminEventPaymentSummary{
 			EventID:                            row.EventID,
 			EventTitle:                         row.EventTitle,
@@ -618,6 +607,8 @@ func (r *paymentRepository) GetEventPaymentSummaries(
 			GrossCapturedAmount:                row.GrossCapturedAmount,
 			TotalRefundedAmount:                row.TotalRefundedAmount,
 			NetCapturedAmount:                  netCaptured,
+			ExceptionalCapturedAmount:          row.ExceptionalCapturedAmount,
+			ExceptionalRefundedAmount:          row.ExceptionalRefundedAmount,
 			Currency:                           finance.CurrencyINR,
 			PendingPaymentsCount:               row.PendingPaymentsCount,
 			FailedPaymentsCount:                row.FailedPaymentsCount,
