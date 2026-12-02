@@ -38,6 +38,7 @@ func TestSetupRouter(t *testing.T) {
 		nil,
 		&handler.AdminBookingHandler{},
 		&handler.AdminSystemHandler{},
+		&handler.ReportHandler{},
 		&handler.ProfileHandler{},
 		&handler.TicketCheckInHandler{},
 		jwtSvc,

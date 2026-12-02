@@ -1086,7 +1086,7 @@ export default function CreateEventStep2DetailsPage() {
                 </div>
 
                 {/* Private */}
-                <div
+                {/* <div
                   role="button"
                   tabIndex={0}
                   onClick={() => {
@@ -1146,7 +1146,7 @@ export default function CreateEventStep2DetailsPage() {
                       can access it. Hidden from search.
                     </span>
                   </div>
-                </div>
+                </div> */}
               </div>
             </div>
           </div>

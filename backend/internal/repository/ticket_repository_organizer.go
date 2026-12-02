@@ -51,7 +51,8 @@ func (r *ticketRepository) buildOrganizerAttendeeBaseQuery(
 		Joins("JOIN events AS e ON e.id = t.event_id").
 		Joins("JOIN bookings AS b ON b.id = t.booking_id").
 		Joins("LEFT JOIN users AS u ON u.id = b.user_id").
-		Where("e.organizer_id = ?", filter.OrganizerID)
+		Where("e.organizer_id = ?", filter.OrganizerID).
+		Where("b.deleted_at IS NULL")
 
 	if filter.EventID != nil && *filter.EventID != uuid.Nil {
 		query = query.Where("t.event_id = ?", *filter.EventID)
@@ -289,7 +290,8 @@ func (r *ticketRepository) GetOrganizerAttendeeStats(
 	query := r.db.WithContext(ctx).Table("tickets AS t").
 		Joins("JOIN events AS e ON e.id = t.event_id").
 		Joins("JOIN bookings AS b ON b.id = t.booking_id").
-		Where("e.organizer_id = ?", filter.OrganizerID)
+		Where("e.organizer_id = ?", filter.OrganizerID).
+		Where("b.deleted_at IS NULL")
 
 	if filter.EventID != nil && *filter.EventID != uuid.Nil {
 		query = query.Where("t.event_id = ?", *filter.EventID)

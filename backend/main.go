@@ -36,6 +36,7 @@ import (
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/pricingtax"
 	profileUC "github.com/adhithyan443/EventHub/backend/internal/usecase/profile"
 	refundUC "github.com/adhithyan443/EventHub/backend/internal/usecase/refund"
+	reportUC "github.com/adhithyan443/EventHub/backend/internal/usecase/report"
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/reservation"
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/settlement"
 	systemmonitoring "github.com/adhithyan443/EventHub/backend/internal/usecase/system_monitoring"
@@ -546,6 +547,29 @@ func main() {
 	systemMonitoringUsecase := systemmonitoring.NewSystemMonitoringUsecase(systemMonitoringRepo, logger)
 	adminSystemHandler := handler.NewAdminSystemHandler(systemMonitoringUsecase, logger)
 
+	// Reporting dependencies (Admin & Organizer reports + CSV export).
+	reportRepo := repository.NewReportRepository(db, logger, cfg.AppLocation)
+	adminReportUsecase, err := reportUC.NewAdminReportUsecase(reportRepo, logger)
+	if err != nil {
+		logger.Error("admin report usecase initialization failed", "error", err)
+		return
+	}
+	organizerReportUsecase, err := reportUC.NewOrganizerReportUsecase(
+		reportRepo,
+		organizerRepo,
+		eventRepository,
+		bookingRepo,
+		ticketRepository,
+		organizerBalanceUsecase,
+		logger,
+	)
+	if err != nil {
+		logger.Error("organizer report usecase initialization failed", "error", err)
+		return
+	}
+	reportHandler := handler.NewReportHandler(adminReportUsecase, organizerReportUsecase, logger)
+	reportHandler.SetAppLocation(cfg.AppLocation)
+
 	// Router setup.
 	router := setupRouter(
 		logger,
@@ -573,6 +597,7 @@ func main() {
 		adminLedgerHandler,
 		adminBookingHandler,
 		adminSystemHandler,
+		reportHandler,
 		profileHandler,
 		checkInHandler,
 		jwtService,

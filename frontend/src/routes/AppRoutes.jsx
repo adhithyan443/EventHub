@@ -31,11 +31,11 @@ import AdminAttendeesPage from "../pages/admin/AdminAttendeesPage";
 import AdminPaymentsPage from "../pages/admin/AdminPaymentsPage";
 import AdminSettlementsPage from "../pages/admin/AdminSettlementsPage";
 import AdminLedgerPage from "../pages/admin/AdminLedgerPage";
-import AdminPlaceholderPage from "../pages/admin/AdminPlaceholderPage";
 import AdminPricingTaxPage from "../pages/admin/AdminPricingTaxPage";
 import AdminProfilePage from "../pages/admin/AdminProfilePage";
 import AdminSystemMonitoringPage from "../pages/admin/AdminSystemMonitoringPage";
 import AdminCategoriesPage from "../pages/admin/AdminCategoriesPage";
+import AdminReportsPage from "../pages/admin/AdminReportsPage";
 import VenueDemoPage from "../pages/venue/VenueDemoPage";
 
 // Organizer UI Components
@@ -56,6 +56,7 @@ import OrganizerPaymentsPage from "../pages/organizer/OrganizerPaymentsPage";
 import OrganizerSettlementsPage from "../pages/organizer/OrganizerSettlementsPage";
 import OrganizerBookingsPage from "../pages/organizer/OrganizerBookingsPage";
 import OrganizerAttendeesPage from "../pages/organizer/OrganizerAttendeesPage";
+import OrganizerReportsPage from "../pages/organizer/OrganizerReportsPage";
 import ScanTicketsPage from "../pages/organizer/ScanTicketsPage";
 
 
@@ -131,7 +132,7 @@ export default function AppRoutes() {
                     <Route path="pricing-tax" element={<AdminPricingTaxPage />} />
                     <Route path="system-monitoring" element={<AdminSystemMonitoringPage />} />
                     <Route path="categories" element={<AdminCategoriesPage />} />
-                    <Route path="reports" element={<AdminPlaceholderPage title="Reports" />} />
+                    <Route path="reports" element={<AdminReportsPage />} />
                     <Route path="profile" element={<AdminProfilePage />} />
                 </Route>
             </Route>
@@ -161,7 +162,7 @@ export default function AppRoutes() {
                     <Route path="attendees" element={<OrganizerAttendeesPage />} />
                     <Route path="payments" element={<OrganizerPaymentsPage />} />
                     <Route path="settlements" element={<OrganizerSettlementsPage />} />
-                    <Route path="reports" element={<OrganizerPlaceholderPage title="Reports" />} />
+                    <Route path="reports" element={<OrganizerReportsPage />} />
                     <Route path="settings" element={<OrganizerPlaceholderPage title="Settings" />} />
                     <Route path="profile" element={<OrganizerProfilePage />} />
                 </Route>

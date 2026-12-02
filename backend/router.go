@@ -39,6 +39,7 @@ func setupRouter(
 	adminLedgerHandler *handler.AdminLedgerHandler,
 	adminBookingHandler *handler.AdminBookingHandler,
 	adminSystemHandler *handler.AdminSystemHandler,
+	reportHandler *handler.ReportHandler,
 	profileHandler *handler.ProfileHandler,
 	checkInHandler *handler.TicketCheckInHandler,
 	jwtService *token.JWTService,
@@ -86,6 +87,7 @@ func setupRouter(
 		organizerPaymentHandler,
 		organizerSettlementHandler,
 		organizerBookingHandler,
+		reportHandler,
 		eventHandler,
 		seatLayoutHandler,
 		checkInHandler,
@@ -106,6 +108,7 @@ func setupRouter(
 		adminLedgerHandler,
 		adminBookingHandler,
 		adminSystemHandler,
+		reportHandler,
 		categoryHandler,
 		jwtService,
 		userRepo,
@@ -221,6 +224,7 @@ func registerOrganizerRoutes(
 	organizerPaymentHandler *handler.OrganizerPaymentHandler,
 	organizerSettlementHandler *handler.OrganizerSettlementHandler,
 	organizerBookingHandler *handler.OrganizerBookingHandler,
+	reportHandler *handler.ReportHandler,
 	eventHandler *handler.EventHandler,
 	seatLayoutHandler *handler.SeatLayoutHandler,
 	checkInHandler *handler.TicketCheckInHandler,
@@ -306,6 +310,22 @@ func registerOrganizerRoutes(
 			attendees.GET("/stats", organizerBookingHandler.GetAttendeeStats)
 			attendees.GET("/export", organizerBookingHandler.ExportAttendees)
 			attendees.GET("", organizerBookingHandler.ListAttendees)
+		}
+	}
+
+	// Organizer reporting & CSV export endpoints (protected by role ORGANIZER).
+	if reportHandler != nil {
+		reports := organizer.Group("/reports")
+		reports.Use(middleware.RequireRole("ORGANIZER"))
+		{
+			reports.GET("/revenue", reportHandler.GetOrganizerRevenueReport)
+			reports.GET("/revenue/export", reportHandler.ExportOrganizerRevenueReport)
+			reports.GET("/events", reportHandler.GetOrganizerEventPerformanceReport)
+			reports.GET("/events/export", reportHandler.ExportOrganizerEventPerformanceReport)
+			reports.GET("/bookings", reportHandler.GetOrganizerBookingReport)
+			reports.GET("/bookings/export", reportHandler.ExportOrganizerBookingReport)
+			reports.GET("/attendees", reportHandler.GetOrganizerAttendeeReport)
+			reports.GET("/attendees/export", reportHandler.ExportOrganizerAttendeeReport)
 		}
 	}
 
@@ -402,6 +422,7 @@ func registerAdminRoutes(
 	adminLedgerHandler *handler.AdminLedgerHandler,
 	adminBookingHandler *handler.AdminBookingHandler,
 	adminSystemHandler *handler.AdminSystemHandler,
+	reportHandler *handler.ReportHandler,
 	categoryHandler *handler.CategoryHandler,
 	jwtService *token.JWTService,
 	userRepo domain.UserRepository,
@@ -479,6 +500,21 @@ func registerAdminRoutes(
 		system := admin.Group("/system")
 		{
 			system.GET("/logs", adminSystemHandler.GetLogs)
+		}
+	}
+
+	// Reporting & CSV export endpoints
+	if reportHandler != nil {
+		reports := admin.Group("/reports")
+		{
+			reports.GET("/revenue", reportHandler.GetAdminRevenueReport)
+			reports.GET("/revenue/export", reportHandler.ExportAdminRevenueReport)
+			reports.GET("/bookings", reportHandler.GetAdminBookingReport)
+			reports.GET("/bookings/export", reportHandler.ExportAdminBookingReport)
+			reports.GET("/refunds", reportHandler.GetAdminRefundReport)
+			reports.GET("/refunds/export", reportHandler.ExportAdminRefundReport)
+			reports.GET("/events", reportHandler.GetAdminEventPerformanceReport)
+			reports.GET("/events/export", reportHandler.ExportAdminEventPerformanceReport)
 		}
 	}
 
