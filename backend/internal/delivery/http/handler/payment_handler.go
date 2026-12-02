@@ -105,6 +105,9 @@ func (h *PaymentHandler) CreatePayment(c *gin.Context) {
 			errors.Is(err, domain.ErrInvalidReservationRequest):
 			c.Error(appErrors.NewValidationError("invalid payment request"))
 
+		case errors.Is(err, domain.ErrEventNotPublic):
+			c.Error(appErrors.NewForbiddenError("event is not publicly available"))
+
 		case errors.Is(err, domain.ErrPaymentRefundPending):
 			c.Error(appErrors.NewConflictError(err.Error()))
 

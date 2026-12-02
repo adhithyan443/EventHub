@@ -66,6 +66,7 @@ func main() {
 		logger.Error("configuration failed", "error", err)
 		return
 	}
+	logger.Info("configuration loaded", "app_env", cfg.AppEnv, "app_timezone", cfg.AppTimezone)
 
 	// Database setup.
 	db, err := database.Connect(cfg.DatabaseURL)
@@ -147,12 +148,14 @@ func main() {
 	emailChangeRepo := repository.NewEmailChangeRequestRepository(db)
 
 	txManager := repository.NewTransactionManager(db, logger)
+	txManager.SetAppLocation(cfg.AppLocation)
 
 	// Reservation dependencies.
 	reservationUsecase := reservation.NewReservationUsecase(
 		txManager,
 		logger,
 	)
+	reservationUsecase.SetAppLocation(cfg.AppLocation)
 
 	reservationHandler := handler.NewReservationHandler(
 		reservationUsecase,
@@ -170,6 +173,7 @@ func main() {
 		txManager,
 		logger,
 	)
+	checkoutUsecase.SetAppLocation(cfg.AppLocation)
 
 	checkoutHandler := handler.NewCheckoutHandler(
 		checkoutUsecase,
@@ -194,6 +198,7 @@ func main() {
 		razorpayProvider,
 		logger,
 	)
+	bookingUsecase.SetAppLocation(cfg.AppLocation)
 
 	refundUsecase := refundUC.NewRefundUsecase(
 		txManager,
@@ -238,6 +243,7 @@ func main() {
 		return
 	}
 	paymentUsecase.SetRefundProcessor(refundUsecase)
+	paymentUsecase.SetAppLocation(cfg.AppLocation)
 
 	paymentHandler := handler.NewPaymentHandler(
 		paymentUsecase,
@@ -249,6 +255,7 @@ func main() {
 	// ticket
 	ticketRepository := repository.NewTicketRepository(db, logger)
 	eventRepository := repository.NewEventRepository(db, logger)
+	eventRepository.SetAppLocation(cfg.AppLocation)
 	eventScheduleRepository := repository.NewEventScheduleRepository(db, logger)
 	venueRepository := repository.NewVenueRepository(db, logger)
 	ticketTypeRepository := repository.NewTicketTypeRepository(db, logger)
@@ -271,6 +278,7 @@ func main() {
 		qrService,
 		logger,
 	)
+	checkInUseCase.SetAppLocation(cfg.AppLocation)
 
 	checkInHandler := handler.NewTicketCheckInHandler(
 		checkInUseCase,
@@ -293,6 +301,7 @@ func main() {
 		s3Service,
 		logger,
 	)
+	eventUsecase.SetAppLocation(cfg.AppLocation)
 	eventUsecase.SetRefundProcessor(refundUsecase)
 	if notifier, ok := emailService.(domain.EventCancellationNotifier); ok {
 		eventUsecase.SetNotifier(notifier)
@@ -419,6 +428,7 @@ func main() {
 	adminOrganizerHandler := handler.NewAdminOrganizerHandler(adminOrganizerUsecase, logger)
 
 	adminEventUsecase := eventUC.NewAdminEventUsecase(txManager, eventRepository, s3Service, logger)
+	adminEventUsecase.SetAppLocation(cfg.AppLocation)
 	adminEventUsecase.SetRefundProcessor(refundUsecase)
 	if notifier, ok := emailService.(domain.EventCancellationNotifier); ok {
 		adminEventUsecase.SetNotifier(notifier)
@@ -481,6 +491,7 @@ func main() {
 		return
 	}
 	organizerBalanceUsecase.SetSettlementRepository(settlementRepo)
+	organizerBalanceUsecase.SetAppLocation(cfg.AppLocation)
 
 	settlementUsecase, err := settlement.NewSettlementUsecase(
 		txManager,
@@ -507,7 +518,7 @@ func main() {
 	)
 
 	// Admin Dashboard dependencies.
-	adminDashboardRepo := repository.NewAdminDashboardRepository(db, logger)
+	adminDashboardRepo := repository.NewAdminDashboardRepositoryWithLocation(db, logger, cfg.AppLocation)
 	adminDashboardUsecase := admindashboard.NewAdminDashboardUsecase(adminDashboardRepo, logger)
 	adminDashboardHandler := handler.NewAdminDashboardHandler(adminDashboardUsecase, logger)
 

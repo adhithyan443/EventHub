@@ -30,8 +30,9 @@ type AdminEventListItem struct {
 	Language       string `json:"language"`
 	AgeRestriction int    `json:"age_restriction"`
 
-	Visibility string `json:"visibility"`
-	Status     string `json:"status"`
+	Visibility      string `json:"visibility"`
+	Status          string `json:"status"`
+	LifecycleStatus string `json:"lifecycle_status"`
 
 	SeatLayoutType string `json:"seat_layout_type"`
 
@@ -63,6 +64,9 @@ type AdminEventStatusCounts struct {
 	Published int64 `json:"published"`
 	Draft     int64 `json:"draft"`
 	Cancelled int64 `json:"cancelled"`
+	Upcoming  int64 `json:"upcoming"`
+	Ongoing   int64 `json:"ongoing"`
+	Completed int64 `json:"completed"`
 }
 
 type AdminEventList struct {
@@ -102,6 +106,7 @@ type AdminEventOrganizerDetails struct {
 
 type AdminEventDetails struct {
 	Event               *Event                      `json:"event"`
+	LifecycleStatus     string                      `json:"lifecycle_status"`
 	Organizer           *AdminEventOrganizerDetails `json:"organizer"`
 	Category            *Category                   `json:"category"`
 	Schedule            *EventSchedule              `json:"schedule"`

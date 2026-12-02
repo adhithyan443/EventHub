@@ -1698,9 +1698,13 @@ func (h *EventHandler) PublishEvent(c *gin.Context) {
 			})
 
 		case errors.Is(err, eventUsecase.ErrEventNotPublishable):
+			message := "event is not ready to be published"
+			if detail := strings.TrimPrefix(err.Error(), eventUsecase.ErrEventNotPublishable.Error()+": "); detail != "" && detail != err.Error() {
+				message = detail
+			}
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"message": "event is not ready to be published",
+				"message": message,
 			})
 
 		default:

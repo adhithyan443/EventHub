@@ -5,11 +5,18 @@ import EditEventModal from "../../components/admin/EditEventModal";
 import PublishEventModal from "../../components/admin/PublishEventModal";
 import DeleteEventModal from "../../components/admin/DeleteEventModal";
 import AdminCancelEventModal from "../../components/admin/AdminCancelEventModal";
+import {
+  getEffectiveEventStatus,
+  canCancelEvent,
+} from "../../utils/eventLifecycle";
 import notify from "../../utils/toast";
 
 const PER_PAGE = 10;
 
 const statusBadgeStyles = {
+  UPCOMING: "bg-[#eef2ff] text-[#3730a3] border border-[#c7d2fe]",
+  ONGOING: "bg-[#dcfce7] text-[#15803d] border border-[#bbf7d0]",
+  COMPLETED: "bg-[#e0f2fe] text-[#0369a1] border border-[#bae6fd]",
   PUBLISHED: "bg-[#dcfce7] text-[#15803d] border border-[#bbf7d0]",
   DRAFT: "bg-[#fef9c3] text-[#854d0e] border border-[#fef08a]",
   CANCELLED: "bg-[#fee2e2] text-[#b91c1c] border border-[#fecaca]",
@@ -29,6 +36,9 @@ export default function AdminEventsPage() {
     published: 0,
     draft: 0,
     cancelled: 0,
+    upcoming: 0,
+    ongoing: 0,
+    completed: 0,
   });
 
   const [categories, setCategories] = useState([]);
@@ -201,6 +211,9 @@ export default function AdminEventsPage() {
 
   const statusTabs = [
     { key: "all", label: "All Events", count: statusCounts?.total ?? 0 },
+    { key: "upcoming", label: "Upcoming", count: statusCounts?.upcoming ?? 0 },
+    { key: "ongoing", label: "Ongoing", count: statusCounts?.ongoing ?? 0 },
+    { key: "completed", label: "Completed", count: statusCounts?.completed ?? 0 },
     { key: "published", label: "Published", count: statusCounts?.published ?? 0 },
     { key: "draft", label: "Draft", count: statusCounts?.draft ?? 0 },
     { key: "cancelled", label: "Cancelled", count: statusCounts?.cancelled ?? 0 },
@@ -283,7 +296,8 @@ export default function AdminEventsPage() {
               {statusCounts?.published ?? 0}
             </div>
             <div className="text-xs mt-1 text-[#15803d] font-medium">
-              Live & open for ticket bookings
+              {(statusCounts?.upcoming ?? 0) + (statusCounts?.ongoing ?? 0)} live for bookings ·{" "}
+              {statusCounts?.completed ?? 0} completed
             </div>
           </div>
 
@@ -504,8 +518,9 @@ export default function AdminEventsPage() {
                   (Array.isArray(events) ? events : []).map((ev) => {
                     if (!ev) return null;
 
+                    const effectiveStatus = getEffectiveEventStatus(ev);
                     const statusClass =
-                      statusBadgeStyles[ev.status?.toUpperCase()] ||
+                      statusBadgeStyles[effectiveStatus] ||
                       "bg-[#f1f3ff] text-[#141b2b]";
                     const typeClass =
                       eventTypeBadgeStyles[ev.event_type?.toUpperCase()] ||
@@ -605,7 +620,7 @@ export default function AdminEventsPage() {
                           <span
                             className={`text-[10px] font-bold px-2 py-0.5 rounded-full inline-block ${statusClass}`}
                           >
-                            {ev.status}
+                            {effectiveStatus}
                           </span>
                         </td>
 
@@ -622,8 +637,8 @@ export default function AdminEventsPage() {
                               Details
                             </button>
 
-                            {/* Cancel (Published only) */}
-                            {ev.status === "PUBLISHED" && (
+                            {/* Cancel (Active Published only) */}
+                            {canCancelEvent(ev) && (
                               <button
                                 type="button"
                                 onClick={() => setActiveCancelEvent(ev)}

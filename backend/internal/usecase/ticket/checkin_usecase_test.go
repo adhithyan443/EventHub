@@ -40,6 +40,7 @@ type mockTxRepos struct {
 	mu           sync.Mutex
 	organizers   map[uuid.UUID]*domain.Organizer
 	events       map[uuid.UUID]*domain.Event
+	schedules    map[uuid.UUID]*domain.EventSchedule
 	bookings     map[uuid.UUID]*domain.Booking
 	tickets      map[uuid.UUID]*domain.Ticket
 	users        map[uuid.UUID]*domain.User
@@ -54,6 +55,7 @@ func newMockTxRepos() *mockTxRepos {
 	return &mockTxRepos{
 		organizers:  make(map[uuid.UUID]*domain.Organizer),
 		events:      make(map[uuid.UUID]*domain.Event),
+		schedules:   make(map[uuid.UUID]*domain.EventSchedule),
 		bookings:    make(map[uuid.UUID]*domain.Booking),
 		tickets:     make(map[uuid.UUID]*domain.Ticket),
 		users:       make(map[uuid.UUID]*domain.User),
@@ -78,6 +80,10 @@ func (m *mockTxRepos) clone() *mockTxRepos {
 	for k, v := range m.events {
 		val := *v
 		c.events[k] = &val
+	}
+	for k, v := range m.schedules {
+		val := *v
+		c.schedules[k] = &val
 	}
 	for k, v := range m.bookings {
 		val := *v
@@ -109,6 +115,7 @@ func (m *mockTxRepos) apply(from *mockTxRepos) {
 
 	m.organizers = from.organizers
 	m.events = from.events
+	m.schedules = from.schedules
 	m.bookings = from.bookings
 	m.tickets = from.tickets
 	m.users = from.users
@@ -132,8 +139,10 @@ func (m *mockTxRepos) OrganizerProfileRepository() domain.OrganizerProfileReposi
 func (m *mockTxRepos) OrganizerAddressRepository() domain.OrganizerAddressRepository         { return nil }
 func (m *mockTxRepos) OrganizerBankAccountRepository() domain.OrganizerBankAccountRepository { return nil }
 func (m *mockTxRepos) CategoryRepository() domain.CategoryRepository                         { return nil }
-func (m *mockTxRepos) VenueRepository() domain.VenueRepository                               { return nil }
-func (m *mockTxRepos) EventScheduleRepository() domain.EventScheduleRepository               { return nil }
+func (m *mockTxRepos) VenueRepository() domain.VenueRepository { return nil }
+func (m *mockTxRepos) EventScheduleRepository() domain.EventScheduleRepository {
+	return &mockEventScheduleRepo{m: m}
+}
 func (m *mockTxRepos) EventSettingRepository() domain.EventSettingRepository                 { return nil }
 func (m *mockTxRepos) EventCancellationRepository() domain.EventCancellationRepository       { return nil }
 func (m *mockTxRepos) EventContactRepository() domain.EventContactRepository                 { return nil }
@@ -236,6 +245,23 @@ func (r *mockEventRepo) FindAllEvents(filter domain.AdminEventFilter) ([]*domain
 func (r *mockEventRepo) GetAdminStatusCounts() (domain.AdminEventStatusCounts, error) {
 	return domain.AdminEventStatusCounts{}, nil
 }
+
+type mockEventScheduleRepo struct {
+	m *mockTxRepos
+}
+
+func (r *mockEventScheduleRepo) Create(schedule *domain.EventSchedule) error { return nil }
+func (r *mockEventScheduleRepo) FindByEventID(eventID uuid.UUID) (*domain.EventSchedule, error) {
+	r.m.mu.Lock()
+	defer r.m.mu.Unlock()
+	sched, ok := r.m.schedules[eventID]
+	if !ok {
+		return nil, domain.ErrEventNotFound
+	}
+	return sched, nil
+}
+func (r *mockEventScheduleRepo) Update(schedule *domain.EventSchedule) error { return nil }
+func (r *mockEventScheduleRepo) DeleteByEventID(eventID uuid.UUID) error   { return nil }
 
 // Mock Booking Repository
 type mockBookingRepo struct {
@@ -540,6 +566,11 @@ func setupTestContext(t *testing.T) (*CheckInUseCase, *mockTxRepos, *QRService, 
 		OrganizerID: organizerID,
 		Title:       "Test Concert",
 		Status:      "PUBLISHED",
+	}
+	repos.schedules[eventID] = &domain.EventSchedule{
+		EventID:   eventID,
+		EventDate: time.Now().AddDate(0, 0, 1),
+		IsAllDay:  true,
 	}
 
 	return useCase, repos, qrService, userID, organizerID, eventID

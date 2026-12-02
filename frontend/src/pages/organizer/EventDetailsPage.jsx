@@ -21,6 +21,12 @@ import {
 } from "../../api/organizerApi";
 import { getOrganizerEventPaymentSummaries } from "../../api/organizerPaymentApi";
 import { findEventPaymentSummaryById } from "../../utils/paymentSummary";
+import {
+  canScanEventTickets,
+  canCancelEvent,
+  getEffectiveEventStatus,
+  resolveLifecycleFallback,
+} from "../../utils/eventLifecycle";
 
 import notify from "../../utils/toast";
 import DeleteEventConfirmationModal from "../../components/organizer/events/DeleteEventConfirmationModal";
@@ -238,6 +244,9 @@ export default function EventDetailsPage() {
               Event: {
                 ...prev.Event,
                 Status: "PUBLISHED",
+                LifecycleStatus:
+                  prev.Event?.LifecycleStatus ||
+                  resolveLifecycleFallback("PUBLISHED", prev.Schedule),
               },
             }
           : prev
@@ -409,7 +418,7 @@ export default function EventDetailsPage() {
             </button>
           )}
 
-          {String(eventData?.Status || "").toUpperCase() === "PUBLISHED" && (
+          {canScanEventTickets(eventData) && (
             <button
               type="button"
               onClick={() => navigate(getScanTicketsRoute(eventId))}
@@ -422,7 +431,7 @@ export default function EventDetailsPage() {
             </button>
           )}
 
-          {String(eventData?.Status || "").toUpperCase() === "PUBLISHED" && (
+          {canCancelEvent(eventData) && (
             <button
               type="button"
               onClick={() => setShowCancelModal(true)}
@@ -507,7 +516,7 @@ export default function EventDetailsPage() {
                 👥 View Registered Attendees
               </button>
 
-              {String(eventData?.Status || "").toUpperCase() === "PUBLISHED" && (
+              {canCancelEvent(eventData) && (
                 <button
                   type="button"
                   onClick={() => setShowCancelModal(true)}
@@ -557,6 +566,7 @@ export default function EventDetailsPage() {
         onClose={() => setShowCancelModal(false)}
         eventId={eventId}
         eventTitle={eventData?.Title}
+        eventStatus={getEffectiveEventStatus(eventData)}
         onSuccess={handleCancellationSuccess}
       />
     </div>

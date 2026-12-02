@@ -11,6 +11,7 @@ import {
 } from "./OrganizerEventsIcons";
 import { formatCurrency } from "../../../utils/formatters";
 import { resolvePaymentSummaryDisplayState } from "../../../utils/paymentSummary";
+import { getEffectiveEventStatus } from "../../../utils/eventLifecycle";
 import { ORGANIZER_ROUTES } from "../../../constants/eventConstants";
 
 export default function EventDetailsContent({
@@ -178,7 +179,7 @@ export default function EventDetailsContent({
             <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold text-[#141b2b]">
               {eventData.Title || "Untitled Event"}
             </h1>
-            <StatusBadge status={eventData.Status || "DRAFT"} />
+            <StatusBadge status={getEffectiveEventStatus(eventData)} />
           </div>
 
           <p className="text-xs sm:text-sm text-[#565e74]">

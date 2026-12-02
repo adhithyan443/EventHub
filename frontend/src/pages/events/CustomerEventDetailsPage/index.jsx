@@ -12,6 +12,7 @@ import {
 } from "../../../api/reservationApi";
 import useAuthStore from "../../../store/authStore";
 import notify from "../../../utils/toast";
+import { isEventCompleted } from "../../../utils/eventLifecycle";
 
 const formatDate = (dateStr) => {
   if (!dateStr) return "Date TBA";
@@ -463,37 +464,7 @@ export default function CustomerEventDetailsPage() {
     isSalesClosed = now > salesEndDeadline;
   }
 
-  let isEventPast = false;
-  if (event.schedule?.event_date) {
-    const schedDate = parseLocalDateOnly(event.schedule.event_date);
-    if (schedDate) {
-      if (event.schedule.is_all_day || !event.schedule.end_time) {
-        const endOfDay = new Date(schedDate);
-        endOfDay.setHours(23, 59, 59, 999);
-        isEventPast = now > endOfDay;
-      } else {
-        const endParts = event.schedule.end_time.split(":");
-        const endHour = parseInt(endParts[0], 10) || 0;
-        const endMinute = parseInt(endParts[1] || "0", 10) || 0;
-        const endSecond = parseInt(endParts[2] || "0", 10) || 0;
-
-        let startHour = 0;
-        let startMinute = 0;
-        if (event.schedule.start_time) {
-          const startParts = event.schedule.start_time.split(":");
-          startHour = parseInt(startParts[0], 10) || 0;
-          startMinute = parseInt(startParts[1] || "0", 10) || 0;
-        }
-
-        const effectiveEnd = new Date(schedDate);
-        if (endHour < startHour || (endHour === startHour && endMinute < startMinute)) {
-          effectiveEnd.setDate(effectiveEnd.getDate() + 1);
-        }
-        effectiveEnd.setHours(endHour, endMinute, endSecond, 0);
-        isEventPast = now > effectiveEnd;
-      }
-    }
-  }
+  const isEventPast = isEventCompleted(event, null, now);
 
   const allSoldOut =
     event.ticket_types &&
@@ -859,14 +830,22 @@ export default function CustomerEventDetailsPage() {
                                 </strong>
                                 <span
                                   className={`text-[10px] font-semibold px-1.5 py-0.5 rounded inline-block mt-0.5 ${
-                                    isSoldOut
+                                    isEventPast
+                                      ? "bg-slate-100 text-slate-600"
+                                      : isSoldOut
                                       ? "bg-red-100 text-red-700"
                                       : section.status === "SELLING_FAST"
                                       ? "bg-amber-100 text-amber-800"
                                       : "bg-[#dff2ee] text-[#00796d]"
                                   }`}
                                 >
-                                  {isSoldOut ? "Sold Out" : section.status === "SELLING_FAST" ? "Selling Fast" : "Available"}
+                                  {isEventPast
+                                    ? "Event Concluded"
+                                    : isSoldOut
+                                    ? "Sold Out"
+                                    : section.status === "SELLING_FAST"
+                                    ? "Selling Fast"
+                                    : "Available"}
                                 </span>
                               </div>
                             </div>
@@ -1004,14 +983,18 @@ export default function CustomerEventDetailsPage() {
                               <div className="flex flex-col gap-0.5">
                                 <span
                                   className={`rounded px-2 py-0.5 text-xs font-semibold self-start ${
-                                    isSoldOut
+                                    isEventPast
+                                      ? "bg-slate-100 text-slate-600"
+                                      : isSoldOut
                                       ? "bg-red-100 text-red-700"
                                       : tier.status === "SELLING_FAST"
                                       ? "bg-amber-100 text-amber-800"
                                       : "bg-[#dff2ee] text-[#00796d]"
                                   }`}
                                 >
-                                  {isSoldOut
+                                  {isEventPast
+                                    ? "Event Concluded"
+                                    : isSoldOut
                                     ? "Sold Out"
                                     : tier.status === "SELLING_FAST"
                                     ? "Selling Fast"

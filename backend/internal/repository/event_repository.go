@@ -15,15 +15,52 @@ import (
 )
 
 type EventRepository struct {
-	db     *gorm.DB
-	logger *slog.Logger
+	db          *gorm.DB
+	logger      *slog.Logger
+	appLocation *time.Location
+	nowFunc     func() time.Time
 }
 
 func NewEventRepository(db *gorm.DB, logger *slog.Logger) *EventRepository {
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &EventRepository{
-		db:     db,
-		logger: logger,
+		db:          db,
+		logger:      logger,
+		appLocation: defaultLoc,
 	}
+}
+
+func NewEventRepositoryWithLocation(db *gorm.DB, logger *slog.Logger, appLocation *time.Location) *EventRepository {
+	repo := NewEventRepository(db, logger)
+	repo.SetAppLocation(appLocation)
+	return repo
+}
+
+// SetAppLocation configures the application timezone used for SQL schedule evaluations.
+func (r *EventRepository) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		r.appLocation = loc
+	}
+}
+
+// SetNowFunc overrides time.Now for deterministic lifecycle tests.
+func (r *EventRepository) SetNowFunc(fn func() time.Time) {
+	r.nowFunc = fn
+}
+
+func (r *EventRepository) now() time.Time {
+	if r.nowFunc != nil {
+		return r.nowFunc()
+	}
+	return time.Now()
+}
+
+func (r *EventRepository) appLoc() *time.Location {
+	if r.appLocation != nil {
+		return r.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
 }
 
 func (r *EventRepository) Create(event *domain.Event) error {
@@ -189,15 +226,16 @@ func (r *EventRepository) FindByOrganizerID(
 	var events []*domain.OrganizerEvent
 	var total int64
 
-	offset := (page - 1) * limit
+	now := r.now()
+	loc := r.appLoc()
+	nowWall := formatWallClockTimestamp(now, loc)
 
 	countQuery := r.db.
 		Table("events AS e").
+		Joins("LEFT JOIN event_schedules AS es ON es.event_id = e.id").
 		Where("e.organizer_id = ?::uuid", organizerID)
 
-	if status != "" {
-		countQuery = countQuery.Where("e.status = ?", status)
-	}
+	countQuery = applyEventStatusFilter(countQuery, status, now, loc)
 	if search != "" {
 		countQuery = countQuery.Where(
 			"LOWER(e.title) LIKE ?",
@@ -213,6 +251,47 @@ func (r *EventRepository) FindByOrganizerID(
 		)
 		return nil, 0, err
 	}
+
+	listQuery := r.buildOrganizerEventsListQuery(organizerID, page, limit, status, search, now, loc, nowWall)
+
+	if err := listQuery.
+		Scan(&events).Error; err != nil {
+
+		r.logger.Error(
+			"event_list_fetch_failed",
+			"organizer_id", organizerID,
+			"page", page,
+			"limit", limit,
+			"status", status,
+			"search", search,
+			"error", err,
+		)
+		return nil, 0, err
+	}
+
+	r.logger.Info(
+		"organizer_events_fetched",
+		"organizer_id", organizerID,
+		"count", len(events),
+		"total", total,
+		"page", page,
+		"limit", limit,
+	)
+
+	return events, total, nil
+}
+
+func (r *EventRepository) buildOrganizerEventsListQuery(
+	organizerID uuid.UUID,
+	page int,
+	limit int,
+	status string,
+	search string,
+	now time.Time,
+	loc *time.Location,
+	nowWall string,
+) *gorm.DB {
+	offset := (page - 1) * limit
 
 	listQuery := r.db.
 		Table("events AS e").
@@ -237,6 +316,7 @@ func (r *EventRepository) FindByOrganizerID(
 
 			e.visibility,
 			e.status,
+			%s AS lifecycle_status,
 
 			COALESCE(eset.seat_layout_type, '') AS seat_layout_type,
 
@@ -286,17 +366,14 @@ func (r *EventRepository) FindByOrganizerID(
 
 			e.created_at,
 			e.updated_at
-		`, authoritativeActiveTicketsForBookingExprSQL)).
+		`, eventLifecycleCaseSQL, authoritativeActiveTicketsForBookingExprSQL), nowWall, nowWall).
 		Joins("INNER JOIN categories AS c ON c.id = e.category_id").
 		Joins("LEFT JOIN venues AS v ON v.id = e.venue_id::uuid").
-		// Joins("LEFT JOIN venues AS v ON v.id = e.venue_id").
 		Joins("LEFT JOIN event_schedules AS es ON es.event_id = e.id").
 		Joins("LEFT JOIN event_settings AS eset ON eset.event_id = e.id").
 		Where("e.organizer_id = ?::uuid", organizerID)
 
-	if status != "" {
-		listQuery = listQuery.Where("e.status = ?", status)
-	}
+	listQuery = applyEventStatusFilter(listQuery, status, now, loc)
 	if search != "" {
 		listQuery = listQuery.Where(
 			"LOWER(e.title) LIKE ?",
@@ -304,34 +381,10 @@ func (r *EventRepository) FindByOrganizerID(
 		)
 	}
 
-	if err := listQuery.
+	return listQuery.
 		Order("e.created_at DESC").
 		Offset(offset).
-		Limit(limit).
-		Scan(&events).Error; err != nil {
-
-		r.logger.Error(
-			"event_list_fetch_failed",
-			"organizer_id", organizerID,
-			"page", page,
-			"limit", limit,
-			"status", status,
-			"search", search,
-			"error", err,
-		)
-		return nil, 0, err
-	}
-
-	r.logger.Info(
-		"organizer_events_fetched",
-		"organizer_id", organizerID,
-		"count", len(events),
-		"total", total,
-		"page", page,
-		"limit", limit,
-	)
-
-	return events, total, nil
+		Limit(limit)
 }
 
 func toEventModel(event *domain.Event) *models.EventModel {
@@ -388,28 +441,57 @@ func (r *EventRepository) FindPublicEvents(
 	var events []*domain.PublicEvent
 	var total int64
 
-	offset := (filter.Page - 1) * filter.Limit
+	now := r.now()
+	loc := r.appLoc()
+	nowWall := formatWallClockTimestamp(now, loc)
 
-	now := time.Now()
+	baseQuery := r.buildPublicEventsBaseQuery(filter, nowWall)
 
+	if err := baseQuery.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		r.logger.Error(
+			"public_event_count_failed",
+			"error", err,
+		)
+
+		return nil, 0, err
+	}
+
+	query := r.buildPublicEventsListQuery(baseQuery.Session(&gorm.Session{}), filter, nowWall)
+
+	if err := query.Scan(&events).Error; err != nil {
+		r.logger.Error(
+			"public_event_fetch_failed",
+			"page", filter.Page,
+			"limit", filter.Limit,
+			"error", err,
+		)
+
+		return nil, 0, err
+	}
+
+	r.logger.Info(
+		"public_events_fetched",
+		"count", len(events),
+		"total", total,
+		"page", filter.Page,
+		"limit", filter.Limit,
+	)
+
+	return events, total, nil
+}
+
+func (r *EventRepository) buildPublicEventsBaseQuery(
+	filter domain.PublicEventFilter,
+	nowWall string,
+) *gorm.DB {
 	baseQuery := r.db.
 		Table("events AS e").
 		Joins("INNER JOIN categories AS c ON c.id = e.category_id").
 		Joins("LEFT JOIN venues AS v ON v.id = e.venue_id").
 		Joins("INNER JOIN event_schedules AS es ON es.event_id = e.id").
 		Joins("LEFT JOIN event_settings AS eset ON eset.event_id = e.id").
-		Where("e.status = ?", domain.EventStatusPublished).
 		Where("e.visibility = ?", "PUBLIC").
-		Where(`(
-			CASE
-				WHEN es.is_all_day = true THEN (es.event_date + TIME '23:59:59')
-				WHEN es.end_time IS NOT NULL AND es.start_time IS NOT NULL AND es.end_time < es.start_time
-					THEN (es.event_date + INTERVAL '1 day' + es.end_time)
-				WHEN es.end_time IS NOT NULL
-					THEN (es.event_date + es.end_time)
-				ELSE (es.event_date + TIME '23:59:59')
-			END
-		) >= ?`, now)
+		Where(activePublishedEventsConditionSQL, nowWall)
 
 	if filter.Keyword != "" {
 		keyword := "%" + strings.ToLower(filter.Keyword) + "%"
@@ -513,17 +595,18 @@ func (r *EventRepository) FindPublicEvents(
 		}
 	}
 
-	if err := baseQuery.Count(&total).Error; err != nil {
-		r.logger.Error(
-			"public_event_count_failed",
-			"error", err,
-		)
+	return baseQuery
+}
 
-		return nil, 0, err
-	}
+func (r *EventRepository) buildPublicEventsListQuery(
+	baseQuery *gorm.DB,
+	filter domain.PublicEventFilter,
+	nowWall string,
+) *gorm.DB {
+	offset := (filter.Page - 1) * filter.Limit
 
 	query := baseQuery.
-		Select(`
+		Select(fmt.Sprintf(`
 			e.id,
 			e.category_id,
 			c.name AS category_name,
@@ -540,6 +623,7 @@ func (r *EventRepository) FindPublicEvents(
 			e.age_restriction,
 			e.visibility,
 			e.status,
+			%s AS lifecycle_status,
 
 			es.event_date,
 			es.start_time,
@@ -565,7 +649,7 @@ func (r *EventRepository) FindPublicEvents(
 
 			e.created_at,
 			e.updated_at
-		`)
+		`, eventLifecycleCaseSQL), nowWall, nowWall)
 
 	switch strings.ToLower(strings.TrimSpace(filter.Sort)) {
 	case "price_asc":
@@ -582,28 +666,7 @@ func (r *EventRepository) FindPublicEvents(
 		query = query.Order("es.event_date ASC").Order("es.start_time ASC").Order("e.created_at DESC")
 	}
 
-	query = query.Offset(offset).Limit(filter.Limit)
-
-	if err := query.Scan(&events).Error; err != nil {
-		r.logger.Error(
-			"public_event_fetch_failed",
-			"page", filter.Page,
-			"limit", filter.Limit,
-			"error", err,
-		)
-
-		return nil, 0, err
-	}
-
-	r.logger.Info(
-		"public_events_fetched",
-		"count", len(events),
-		"total", total,
-		"page", filter.Page,
-		"limit", filter.Limit,
-	)
-
-	return events, total, nil
+	return query.Offset(offset).Limit(filter.Limit)
 }
 
 func (r *EventRepository) FindAllEvents(
@@ -616,17 +679,18 @@ func (r *EventRepository) FindAllEvents(
 		filter.Limit = 10
 	}
 
-	offset := (filter.Page - 1) * filter.Limit
+	now := r.now()
+	loc := r.appLoc()
+	nowWall := formatWallClockTimestamp(now, loc)
 	var events []*domain.AdminEventListItem
 	var total int64
 
 	countQuery := r.db.Table("events AS e").
 		Joins("LEFT JOIN organizer_profiles AS op ON op.organizer_id = e.organizer_id").
-		Joins("LEFT JOIN categories AS c ON c.id = e.category_id")
+		Joins("LEFT JOIN categories AS c ON c.id = e.category_id").
+		Joins("LEFT JOIN event_schedules AS es ON es.event_id = e.id")
 
-	if filter.Status != "" && !strings.EqualFold(filter.Status, "ALL") {
-		countQuery = countQuery.Where("e.status = ?", strings.ToUpper(filter.Status))
-	}
+	countQuery = applyEventStatusFilter(countQuery, filter.Status, now, loc)
 	if filter.CategoryID != nil {
 		countQuery = countQuery.Where("e.category_id = ?", *filter.CategoryID)
 	}
@@ -648,6 +712,25 @@ func (r *EventRepository) FindAllEvents(
 		r.logger.Error("admin_event_list_count_failed", "error", err)
 		return nil, 0, err
 	}
+
+	listQuery := r.buildAdminEventsListQuery(filter, now, loc, nowWall)
+
+	if err := listQuery.
+		Scan(&events).Error; err != nil {
+		r.logger.Error("admin_event_list_fetch_failed", "error", err)
+		return nil, 0, err
+	}
+
+	return events, total, nil
+}
+
+func (r *EventRepository) buildAdminEventsListQuery(
+	filter domain.AdminEventFilter,
+	now time.Time,
+	loc *time.Location,
+	nowWall string,
+) *gorm.DB {
+	offset := (filter.Page - 1) * filter.Limit
 
 	listQuery := r.db.Table("events AS e").
 		Select(fmt.Sprintf(`
@@ -674,6 +757,7 @@ func (r *EventRepository) FindAllEvents(
 
 			e.visibility,
 			e.status,
+			%s AS lifecycle_status,
 
 			COALESCE(eset.seat_layout_type, '') AS seat_layout_type,
 
@@ -723,7 +807,7 @@ func (r *EventRepository) FindAllEvents(
 
 			e.created_at,
 			e.updated_at
-		`, authoritativeActiveTicketsForBookingExprSQL)).
+		`, eventLifecycleCaseSQL, authoritativeActiveTicketsForBookingExprSQL), nowWall, nowWall).
 		Joins("LEFT JOIN organizer_profiles AS op ON op.organizer_id = e.organizer_id").
 		Joins("LEFT JOIN organizers AS o ON o.id = e.organizer_id").
 		Joins("LEFT JOIN users AS u ON u.id = o.user_id").
@@ -732,9 +816,7 @@ func (r *EventRepository) FindAllEvents(
 		Joins("LEFT JOIN event_schedules AS es ON es.event_id = e.id").
 		Joins("LEFT JOIN event_settings AS eset ON eset.event_id = e.id")
 
-	if filter.Status != "" && !strings.EqualFold(filter.Status, "ALL") {
-		listQuery = listQuery.Where("e.status = ?", strings.ToUpper(filter.Status))
-	}
+	listQuery = applyEventStatusFilter(listQuery, filter.Status, now, loc)
 	if filter.CategoryID != nil {
 		listQuery = listQuery.Where("e.category_id = ?", *filter.CategoryID)
 	}
@@ -752,44 +834,35 @@ func (r *EventRepository) FindAllEvents(
 		)
 	}
 
-	if err := listQuery.
+	return listQuery.
 		Order("e.created_at DESC").
 		Offset(offset).
-		Limit(filter.Limit).
-		Scan(&events).Error; err != nil {
-		r.logger.Error("admin_event_list_fetch_failed", "error", err)
-		return nil, 0, err
-	}
-
-	return events, total, nil
+		Limit(filter.Limit)
 }
 
 func (r *EventRepository) GetAdminStatusCounts() (domain.AdminEventStatusCounts, error) {
 	var statusCounts domain.AdminEventStatusCounts
-	type statusCountRow struct {
-		Status string `gorm:"column:status"`
-		Count  int64  `gorm:"column:count"`
-	}
-	var countRows []statusCountRow
 
-	if err := r.db.Model(&models.EventModel{}).
-		Select("status, count(*) as count").
-		Group("status").
-		Scan(&countRows).Error; err != nil {
+	now := r.now()
+	loc := r.appLoc()
+	nowWall := formatWallClockTimestamp(now, loc)
+
+	queryStr := fmt.Sprintf(`
+		SELECT
+			COUNT(*) AS total,
+			COALESCE(SUM(CASE WHEN e.status = 'PUBLISHED' THEN 1 ELSE 0 END), 0) AS published,
+			COALESCE(SUM(CASE WHEN e.status = 'DRAFT' THEN 1 ELSE 0 END), 0) AS draft,
+			COALESCE(SUM(CASE WHEN e.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled,
+			COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS upcoming,
+			COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS ongoing,
+			COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS completed
+		FROM events AS e
+		LEFT JOIN event_schedules AS es ON es.event_id = e.id
+	`, upcomingPublishedEventsConditionSQL, ongoingPublishedEventsConditionSQL, completedPublishedEventsConditionSQL)
+
+	if err := r.db.Raw(queryStr, nowWall, nowWall, nowWall, nowWall).Scan(&statusCounts).Error; err != nil {
 		r.logger.Error("event_status_counts_failed", "error", err)
 		return statusCounts, err
-	}
-
-	for _, row := range countRows {
-		statusCounts.Total += row.Count
-		switch strings.ToUpper(row.Status) {
-		case "PUBLISHED":
-			statusCounts.Published = row.Count
-		case "DRAFT":
-			statusCounts.Draft = row.Count
-		case "CANCELLED":
-			statusCounts.Cancelled = row.Count
-		}
 	}
 
 	return statusCounts, nil

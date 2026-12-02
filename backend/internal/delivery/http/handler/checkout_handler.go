@@ -72,8 +72,12 @@ func (h *CheckoutHandler) CreateCheckout(c *gin.Context) {
 		case errors.Is(err, domain.ErrInvalidReservationRequest):
 			c.Error(appErrors.NewValidationError("invalid or expired reservation"))
 
+		case errors.Is(err, domain.ErrEventNotPublic):
+			c.Error(appErrors.NewForbiddenError("event is not publicly available"))
+
 		case errors.Is(err, domain.ErrSeatReservationNotFound),
-			errors.Is(err, domain.ErrCheckoutNotFound):
+			errors.Is(err, domain.ErrCheckoutNotFound),
+			errors.Is(err, domain.ErrEventNotFound):
 			c.Error(appErrors.NewNotFoundError("reservation not found"))
 
 		case errors.Is(err, domain.ErrPricingConfigurationUnavailable):

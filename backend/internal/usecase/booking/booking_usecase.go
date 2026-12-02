@@ -21,6 +21,8 @@ type BookingUsecase struct {
 	refundProvider     domain.PaymentRefundProvider
 	receiptPDFService  *invoice.ReceiptPDFService
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewBookingUsecase(
@@ -31,12 +33,39 @@ func NewBookingUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &BookingUsecase{
 		transactionManager: transactionManager,
 		refundProvider:     refundProvider,
 		receiptPDFService:  invoice.NewReceiptPDFService(),
 		logger:             logger,
+		appLocation:        defaultLoc,
 	}
+}
+
+func (u *BookingUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *BookingUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *BookingUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *BookingUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().In(u.appLoc())
+	}
+	return time.Now().In(u.appLoc())
 }
 
 type CreateBookingRequest struct {
@@ -60,7 +89,7 @@ func (u *BookingUsecase) CreateBooking(
 
 	err := u.transactionManager.WithinTransaction(
 		func(tx domain.TransactionRepositories) error {
-			now := time.Now()
+			now := u.now()
 
 			checkout, err := tx.CheckoutRepository().FindByID(
 				ctx,
@@ -114,16 +143,16 @@ func (u *BookingUsecase) CreateBooking(
 				return domain.ErrInvalidReservationRequest
 			}
 
-			// Validate that the event is public and not cancelled.
-			if tx.EventRepository() != nil {
-				event, evErr := tx.EventRepository().FindByID(reservation.EventID)
-				if evErr == nil {
-					if event.Status != domain.EventStatusPublished {
-						return domain.ErrEventNotPublic
-					}
-				} else if !errors.Is(evErr, domain.ErrEventNotFound) {
-					return evErr
-				}
+			// Enforce publication status, active schedule lifecycle, and sales window for new purchases.
+			if err := domain.ValidateEventPurchaseByRepositories(
+				tx.EventRepository(),
+				tx.EventScheduleRepository(),
+				tx.EventSettingRepository(),
+				reservation.EventID,
+				now,
+				u.appLoc(),
+			); err != nil {
+				return err
 			}
 
 			reservationItems, err := tx.SeatReservationRepository().
@@ -263,11 +292,22 @@ func (u *BookingUsecase) CreateBooking(
 			)
 		}
 
-		u.logger.ErrorContext(ctx, "booking creation failed",
-			slog.String("checkout_id", req.CheckoutID.String()),
-			slog.String("user_id", req.UserID.String()),
-			slog.String("error", err.Error()),
-		)
+		if errors.Is(err, domain.ErrInvalidReservationRequest) ||
+			errors.Is(err, domain.ErrEventNotPublic) ||
+			errors.Is(err, domain.ErrCheckoutNotFound) ||
+			errors.Is(err, domain.ErrSeatReservationNotFound) {
+			u.logger.WarnContext(ctx, "booking creation rejected",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		} else {
+			u.logger.ErrorContext(ctx, "booking creation failed",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
 		return nil, err
 	}
 

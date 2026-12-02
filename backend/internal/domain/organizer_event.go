@@ -27,8 +27,9 @@ type OrganizerEvent struct {
 	Language       string
 	AgeRestriction int
 
-	Visibility string
-	Status     string
+	Visibility      string
+	Status          string
+	LifecycleStatus string
 
 	SeatLayoutType string
 

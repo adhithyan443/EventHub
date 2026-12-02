@@ -20,6 +20,8 @@ type EventCancellationUsecase struct {
 	notifier           domain.EventCancellationNotifier
 	dispatchTracker    domain.DispatchTracker
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewEventCancellationUsecase(
@@ -30,11 +32,38 @@ func NewEventCancellationUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &EventCancellationUsecase{
 		transactionManager: transactionManager,
 		refundProcessor:    refundProcessor,
 		logger:             logger,
+		appLocation:        defaultLoc,
 	}
+}
+
+func (u *EventCancellationUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *EventCancellationUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *EventCancellationUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *EventCancellationUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
 }
 
 func (u *EventCancellationUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -207,7 +236,7 @@ func (u *EventCancellationUsecase) GetCancellationPreview(
 			return err
 		}
 
-		p, err := u.calculateCancellationPreviewInTx(ctx, tx, event, time.Now().UTC())
+		p, err := u.calculateCancellationPreviewInTx(ctx, tx, event, u.now())
 		if err != nil {
 			return err
 		}
@@ -259,7 +288,7 @@ func (u *EventCancellationUsecase) GetCancellationPreviewForOrganizer(
 			return ErrUnauthorizedOrganizer
 		}
 
-		p, err := u.calculateCancellationPreviewInTx(ctx, tx, event, time.Now().UTC())
+		p, err := u.calculateCancellationPreviewInTx(ctx, tx, event, u.now())
 		if err != nil {
 			return err
 		}
@@ -296,7 +325,7 @@ func (u *EventCancellationUsecase) cancelEventAndGenerateRefunds(
 	}
 
 	err := u.transactionManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
-		now := time.Now().UTC()
+		now := u.now()
 
 		var event *domain.Event
 		if isOrganizer {
@@ -398,7 +427,7 @@ func (u *EventCancellationUsecase) cancelEventAndGenerateRefunds(
 			}
 		}
 
-		assessment := evaluateCancellationEligibility(event, schedule, settlements, now)
+		assessment := u.evaluateCancellationEligibility(ctx, event, schedule, settlements, now)
 		if !assessment.IsCancellable {
 			switch {
 			case errors.Is(assessment.FirstBlockingError, domain.ErrEventAlreadyCancelled):
@@ -1051,34 +1080,8 @@ func (u *EventCancellationUsecase) buildSummaryInTx(
 	}, nil
 }
 
-func isEventConcluded(schedule *domain.EventSchedule, now time.Time) bool {
-	if schedule == nil {
-		return false
-	}
-	loc := time.UTC
-	if schedule.EventDate.Location() != nil {
-		loc = schedule.EventDate.Location()
-	}
-
-	var conclusion time.Time
-	if schedule.IsAllDay || schedule.EndTime.IsZero() {
-		conclusion = time.Date(
-			schedule.EventDate.Year(), schedule.EventDate.Month(), schedule.EventDate.Day(),
-			23, 59, 59, 999999999, loc,
-		).UTC()
-	} else {
-		conclusion = time.Date(
-			schedule.EventDate.Year(), schedule.EventDate.Month(), schedule.EventDate.Day(),
-			schedule.EndTime.Hour(), schedule.EndTime.Minute(), schedule.EndTime.Second(),
-			0, loc,
-		).UTC()
-
-		if !schedule.StartTime.IsZero() && schedule.EndTime.Before(schedule.StartTime) {
-			conclusion = conclusion.AddDate(0, 0, 1)
-		}
-	}
-
-	return now.After(conclusion)
+func isEventConcluded(schedule *domain.EventSchedule, now time.Time, loc *time.Location) (bool, error) {
+	return domain.IsEventConcluded(schedule, now, loc)
 }
 
 type CancellationEligibilityAssessment struct {
@@ -1092,7 +1095,8 @@ type CancellationEligibilityAssessment struct {
 	SettlementWarning       string
 }
 
-func evaluateCancellationEligibility(
+func (u *EventCancellationUsecase) evaluateCancellationEligibility(
+	ctx context.Context,
 	event *domain.Event,
 	schedule *domain.EventSchedule,
 	settlements []*domain.Settlement,
@@ -1120,10 +1124,24 @@ func evaluateCancellationEligibility(
 	}
 
 	// 2. Event schedule / past conclusion check
-	if schedule != nil && isEventConcluded(schedule, now) {
-		assessment.BlockingReasons = append(assessment.BlockingReasons, "event has already concluded")
-		if assessment.FirstBlockingError == nil {
-			assessment.FirstBlockingError = domain.ErrPastEventCannotBeCancelled
+	if event.Status == domain.EventStatusPublished {
+		concluded, err := isEventConcluded(schedule, now, u.appLoc())
+		if err != nil {
+			if u.logger != nil {
+				u.logger.WarnContext(ctx, "cancellation_eligibility_invalid_schedule",
+					slog.String("event_id", event.ID.String()),
+					slog.Any("error", err),
+				)
+			}
+			assessment.BlockingReasons = append(assessment.BlockingReasons, "event schedule is missing or invalid")
+			if assessment.FirstBlockingError == nil {
+				assessment.FirstBlockingError = domain.ErrEventCannotBeCancelled
+			}
+		} else if concluded {
+			assessment.BlockingReasons = append(assessment.BlockingReasons, "event has already concluded")
+			if assessment.FirstBlockingError == nil {
+				assessment.FirstBlockingError = domain.ErrPastEventCannotBeCancelled
+			}
 		}
 	}
 
@@ -1193,7 +1211,7 @@ func (u *EventCancellationUsecase) calculateCancellationPreviewInTx(
 		}
 	}
 
-	assessment := evaluateCancellationEligibility(event, schedule, settlements, now)
+	assessment := u.evaluateCancellationEligibility(ctx, event, schedule, settlements, now)
 	blockingReasons := assessment.BlockingReasons
 	if blockingReasons == nil {
 		blockingReasons = []string{}

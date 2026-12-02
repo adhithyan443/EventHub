@@ -105,6 +105,9 @@ func (h *TicketCheckInHandler) CheckIn(ctx *gin.Context) {
 				"event or ticket not found",
 			))
 
+		case errors.Is(err, ticket.ErrEventCheckInNotAllowed):
+			ctx.Error(appErrors.NewConflictError(err.Error()))
+
 		case errors.Is(err, domain.ErrTicketNotValid):
 			ctx.Error(appErrors.NewConflictError(
 				"ticket is invalid or has already been used",
@@ -217,6 +220,9 @@ func (h *TicketCheckInHandler) LookupManualBooking(ctx *gin.Context) {
 				"booking not found for this event",
 			))
 
+		case errors.Is(err, ticket.ErrEventCheckInNotAllowed):
+			ctx.Error(appErrors.NewConflictError(err.Error()))
+
 		default:
 			h.logger.Error(
 				"manual_booking_lookup_failed",
@@ -298,6 +304,9 @@ func (h *TicketCheckInHandler) ConfirmManualBooking(ctx *gin.Context) {
 			ctx.Error(appErrors.NewConflictError(
 				"booking is not eligible for check-in",
 			))
+
+		case errors.Is(err, ticket.ErrEventCheckInNotAllowed):
+			ctx.Error(appErrors.NewConflictError(err.Error()))
 
 		case errors.Is(err, domain.ErrTicketNotValid):
 			ctx.Error(appErrors.NewConflictError(

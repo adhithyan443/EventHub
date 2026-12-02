@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +32,8 @@ type OrganizerBalanceUsecase struct {
 	refundRepo      domain.RefundRepository
 	settlementRepo  domain.SettlementRepository
 	logger          *slog.Logger
+	appLocation     *time.Location
+	nowFunc         func() time.Time
 }
 
 func NewOrganizerBalanceUsecase(
@@ -61,6 +62,7 @@ func NewOrganizerBalanceUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 
 	return &OrganizerBalanceUsecase{
 		journalRepo:     journalRepo,
@@ -69,7 +71,33 @@ func NewOrganizerBalanceUsecase(
 		bankAccountRepo: bankAccountRepo,
 		refundRepo:      refundRepo,
 		logger:          logger,
+		appLocation:     defaultLoc,
 	}, nil
+}
+
+func (u *OrganizerBalanceUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *OrganizerBalanceUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *OrganizerBalanceUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *OrganizerBalanceUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
 }
 
 func (u *OrganizerBalanceUsecase) SetSettlementRepository(repo domain.SettlementRepository) {
@@ -151,26 +179,41 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 		return nil, fmt.Errorf("failed to query organizer events: %w", err)
 	}
 
-	now := time.Now().UTC()
+	now := u.now()
+	loc := u.appLoc()
 	eventProjections := make([]domain.EventBalanceProjection, 0, len(organizerEvents))
 	seenEvents := make(map[uuid.UUID]bool, len(organizerEvents))
 
 	for _, event := range organizerEvents {
 		seenEvents[event.ID] = true
 
-		// Determine event lifecycle
+		// Determine event lifecycle via canonical domain resolver
 		var lifecycle domain.EventFinancialLifecycle
+		var scheduleInvalid bool
 		if strings.EqualFold(event.Status, domain.EventStatusCancelled) {
 			lifecycle = domain.EventFinancialCancelled
+		} else if strings.EqualFold(event.Status, domain.EventStatusDraft) {
+			lifecycle = ""
 		} else {
-			conclusionTime := calculateEventConclusionTime(event.EventDate, event.StartTime, event.EndTime, event.IsAllDay)
-			startTime := calculateEventStartTime(event.EventDate, event.StartTime)
-			if now.Before(startTime) {
-				lifecycle = domain.EventFinancialUpcoming
-			} else if now.Before(conclusionTime) {
-				lifecycle = domain.EventFinancialOngoing
+			sched, schedErr := domain.ScheduleFromTimeStrings(event.EventDate, event.StartTime, event.EndTime, event.IsAllDay)
+			if schedErr != nil {
+				u.logger.WarnContext(ctx, "balance_projection_invalid_schedule_format",
+					slog.String("event_id", event.ID.String()),
+					slog.Any("error", schedErr),
+				)
+				scheduleInvalid = true
 			} else {
-				lifecycle = domain.EventFinancialCompleted
+				resolved, lcErr := domain.ResolveEventLifecycle(event.Status, sched, now, loc)
+				if lcErr != nil {
+					u.logger.WarnContext(ctx, "balance_projection_lifecycle_resolution_failed",
+						slog.String("event_id", event.ID.String()),
+						slog.String("status", event.Status),
+						slog.Any("error", lcErr),
+					)
+					scheduleInvalid = true
+				} else {
+					lifecycle = domain.EventFinancialLifecycle(resolved)
+				}
 			}
 		}
 
@@ -249,6 +292,16 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 				isEligible = true
 			} else if availableBalance.IsZero() && len(ineligibilityReasons) == 0 {
 				ineligibilityReasons = append(ineligibilityReasons, "NO_AVAILABLE_BALANCE")
+			}
+
+		default:
+			if netPayable.IsPositive() {
+				pendingBalance = netPayable
+			}
+			if scheduleInvalid {
+				ineligibilityReasons = append(ineligibilityReasons, "INVALID_EVENT_SCHEDULE")
+			} else {
+				ineligibilityReasons = append(ineligibilityReasons, "EVENT_NOT_PUBLISHED")
 			}
 		}
 
@@ -393,74 +446,6 @@ func (u *OrganizerBalanceUsecase) GetOrganizerBalanceProjection(
 		HasActiveBankAccount: hasActiveBankAccount,
 		EventBalances:        eventProjections,
 	}, nil
-}
-
-func calculateEventConclusionTime(
-	eventDate time.Time,
-	startTime *string,
-	endTime *string,
-	isAllDay bool,
-) time.Time {
-	loc := time.UTC
-	if eventDate.Location() != nil {
-		loc = eventDate.Location()
-	}
-
-	if isAllDay || endTime == nil || strings.TrimSpace(*endTime) == "" {
-		return time.Date(eventDate.Year(), eventDate.Month(), eventDate.Day(), 23, 59, 59, 999999999, loc).UTC()
-	}
-
-	tStr := strings.TrimSpace(*endTime)
-	var endH, endM, endS int
-	if parts := strings.Split(tStr, ":"); len(parts) >= 2 {
-		endH, _ = strconv.Atoi(parts[0])
-		endM, _ = strconv.Atoi(parts[1])
-		if len(parts) >= 3 {
-			endS, _ = strconv.Atoi(parts[2])
-		}
-	}
-
-	conclusion := time.Date(eventDate.Year(), eventDate.Month(), eventDate.Day(), endH, endM, endS, 0, loc).UTC()
-
-	// Overnight event support (matching event_repository.go:432)
-	if startTime != nil && strings.TrimSpace(*startTime) != "" {
-		startStr := strings.TrimSpace(*startTime)
-		if startParts := strings.Split(startStr, ":"); len(startParts) >= 2 {
-			startH, _ := strconv.Atoi(startParts[0])
-			startM, _ := strconv.Atoi(startParts[1])
-			if endH < startH || (endH == startH && endM < startM) {
-				conclusion = conclusion.AddDate(0, 0, 1)
-			}
-		}
-	}
-
-	return conclusion
-}
-
-func calculateEventStartTime(
-	eventDate time.Time,
-	startTime *string,
-) time.Time {
-	loc := time.UTC
-	if eventDate.Location() != nil {
-		loc = eventDate.Location()
-	}
-
-	if startTime == nil || strings.TrimSpace(*startTime) == "" {
-		return time.Date(eventDate.Year(), eventDate.Month(), eventDate.Day(), 0, 0, 0, 0, loc).UTC()
-	}
-
-	startStr := strings.TrimSpace(*startTime)
-	var startH, startM, startS int
-	if parts := strings.Split(startStr, ":"); len(parts) >= 2 {
-		startH, _ = strconv.Atoi(parts[0])
-		startM, _ = strconv.Atoi(parts[1])
-		if len(parts) >= 3 {
-			startS, _ = strconv.Atoi(parts[2])
-		}
-	}
-
-	return time.Date(eventDate.Year(), eventDate.Month(), eventDate.Day(), startH, startM, startS, 0, loc).UTC()
 }
 
 var _ domain.OrganizerBalanceUsecase = (*OrganizerBalanceUsecase)(nil)

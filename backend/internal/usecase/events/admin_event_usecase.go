@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type AdminEventUsecase struct {
 	storageService      *storage.S3Service
 	logger              *slog.Logger
 	cancellationUsecase *EventCancellationUsecase
+	appLocation         *time.Location
+	nowFunc             func() time.Time
 }
 
 func NewAdminEventUsecase(
@@ -36,6 +39,7 @@ func NewAdminEventUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 
 	return &AdminEventUsecase{
 		txManager:           txManager,
@@ -43,7 +47,40 @@ func NewAdminEventUsecase(
 		storageService:      storageService,
 		logger:              logger,
 		cancellationUsecase: NewEventCancellationUsecase(txManager, nil, logger),
+		appLocation:         defaultLoc,
 	}
+}
+
+func (u *AdminEventUsecase) SetAppLocation(loc *time.Location) {
+	if loc == nil {
+		return
+	}
+	u.appLocation = loc
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetAppLocation(loc)
+	}
+}
+
+func (u *AdminEventUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetNowFunc(fn)
+	}
+}
+
+func (u *AdminEventUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *AdminEventUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
 }
 
 func (u *AdminEventUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -64,36 +101,38 @@ func (u *AdminEventUsecase) SetNotifier(notifier domain.EventCancellationNotifie
 	}
 }
 
+func (u *AdminEventUsecase) getCancellationUsecase() *EventCancellationUsecase {
+	if u.cancellationUsecase == nil {
+		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
+		u.cancellationUsecase.SetAppLocation(u.appLoc())
+		if u.nowFunc != nil {
+			u.cancellationUsecase.SetNowFunc(u.nowFunc)
+		}
+	}
+	return u.cancellationUsecase
+}
+
 func (u *AdminEventUsecase) CancelEvent(
 	ctx context.Context,
 	adminID uuid.UUID,
 	eventID uuid.UUID,
 	reason string,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.CancelEventByAdmin(ctx, adminID, eventID, reason)
+	return u.getCancellationUsecase().CancelEventByAdmin(ctx, adminID, eventID, reason)
 }
 
 func (u *AdminEventUsecase) GetCancellationStatus(
 	ctx context.Context,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetEventCancellationStatus(ctx, eventID)
+	return u.getCancellationUsecase().GetEventCancellationStatus(ctx, eventID)
 }
 
 func (u *AdminEventUsecase) GetCancellationPreview(
 	ctx context.Context,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationPreview, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetCancellationPreview(ctx, eventID)
+	return u.getCancellationUsecase().GetCancellationPreview(ctx, eventID)
 }
 
 func (u *AdminEventUsecase) ListEvents(
@@ -119,6 +158,14 @@ func (u *AdminEventUsecase) ListEvents(
 	statusCounts, err := u.eventRepo.GetAdminStatusCounts()
 	if err != nil {
 		u.logger.WarnContext(ctx, "admin_event_status_counts_failed", "error", err)
+	}
+
+	for _, ev := range events {
+		if strings.EqualFold(ev.Status, domain.EventStatusPublished) && ev.LifecycleStatus == "" {
+			u.logger.WarnContext(ctx, "admin_event_invalid_schedule_lifecycle",
+				"event_id", ev.ID,
+			)
+		}
 	}
 
 	// Presign banner URLs if storage service is available
@@ -264,14 +311,27 @@ func (u *AdminEventUsecase) GetEventDetails(
 		return nil, err
 	}
 
-	// 12. Presign banner URL
-	if details.Event != nil && strings.TrimSpace(details.Event.BannerURL) != "" && u.storageService != nil {
-		if presigned, presignErr := u.storageService.GetPresignedURL(ctx, details.Event.BannerURL); presignErr == nil {
-			details.BannerImageURL = presigned
+		// 12. Presign banner URL
+		if details.Event != nil && strings.TrimSpace(details.Event.BannerURL) != "" && u.storageService != nil {
+			if presigned, presignErr := u.storageService.GetPresignedURL(ctx, details.Event.BannerURL); presignErr == nil {
+				details.BannerImageURL = presigned
+			}
 		}
-	}
 
-	return &details, nil
+		if details.Event != nil {
+			lifecycleStatus, lcErr := domain.ResolveEventLifecycle(details.Event.Status, details.Schedule, u.now(), u.appLoc())
+			if lcErr != nil {
+				u.logger.WarnContext(ctx, "admin_event_details_lifecycle_resolution_failed",
+					"event_id", eventID,
+					"status", details.Event.Status,
+					"error", lcErr,
+				)
+			} else {
+				details.LifecycleStatus = lifecycleStatus
+			}
+		}
+
+		return &details, nil
 }
 
 func (u *AdminEventUsecase) UpdateEvent(
@@ -679,6 +739,24 @@ func (u *AdminEventUsecase) PublishEvent(
 			if schedule.StartTime.IsZero() || schedule.EndTime.IsZero() || !schedule.EndTime.After(schedule.StartTime) {
 				return ErrEventNotPublishable
 			}
+		}
+
+		concluded, lcErr := domain.IsEventConcluded(schedule, u.now(), u.appLoc())
+		if lcErr != nil {
+			u.logger.WarnContext(ctx, "admin_event_publish_schedule_invalid",
+				"admin_id", adminID,
+				"event_id", eventID,
+				"error", lcErr,
+			)
+			return fmt.Errorf("%w: %v", ErrEventNotPublishable, lcErr)
+		}
+		if concluded {
+			u.logger.WarnContext(ctx, "admin_event_publish_past_schedule_rejected",
+				"admin_id", adminID,
+				"event_id", eventID,
+				"event_date", schedule.EventDate.Format("2006-01-02"),
+			)
+			return fmt.Errorf("%w: event schedule has already concluded", ErrEventNotPublishable)
 		}
 
 		// 7. Settings are mandatory

@@ -25,6 +25,8 @@ type PaymentUsecase struct {
 	dispatchTracker    domain.DispatchTracker
 	provider           PaymentProvider
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewPaymentUsecase(
@@ -49,13 +51,40 @@ func NewPaymentUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &PaymentUsecase{
 		transactionManager: transactionManager,
 		bookingUsecase:     bookingUsecase,
 		financeUsecase:     financeUsecase,
 		provider:           provider,
 		logger:             logger,
+		appLocation:        defaultLoc,
 	}, nil
+}
+
+func (u *PaymentUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *PaymentUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *PaymentUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *PaymentUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().In(u.appLoc())
+	}
+	return time.Now().In(u.appLoc())
 }
 
 func (u *PaymentUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -238,12 +267,21 @@ func (u *PaymentUsecase) CreatePayment(
 		},
 	)
 	if err != nil {
-		u.logger.ErrorContext(
-			ctx,
-			"failed to prepare booking for payment",
-			slog.String("checkout_id", req.CheckoutID.String()),
-			slog.Any("error", err),
-		)
+		if errors.Is(err, domain.ErrInvalidReservationRequest) || errors.Is(err, domain.ErrEventNotPublic) {
+			u.logger.WarnContext(
+				ctx,
+				"booking preparation rejected for payment",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.Any("error", err),
+			)
+		} else {
+			u.logger.ErrorContext(
+				ctx,
+				"failed to prepare booking for payment",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.Any("error", err),
+			)
+		}
 		return nil, err
 	}
 
@@ -1393,9 +1431,11 @@ func (u *PaymentUsecase) validateCheckout(
 		return nil, nil, err
 	}
 
+	now := u.now()
+
 	if checkout.UserID != userID ||
 		checkout.Status != domain.CheckoutStatusActive ||
-		!time.Now().Before(checkout.ExpiresAt) {
+		!now.Before(checkout.ExpiresAt) {
 		return nil, nil, domain.ErrCheckoutNotPayable
 	}
 
@@ -1407,19 +1447,29 @@ func (u *PaymentUsecase) validateCheckout(
 
 	if reservation.UserID != userID ||
 		reservation.Status != domain.ReservationStatusActive ||
-		!time.Now().Before(reservation.ExpiresAt) {
+		!now.Before(reservation.ExpiresAt) {
 		return nil, nil, domain.ErrCheckoutNotPayable
 	}
 
-	if tx.EventRepository() != nil {
-		event, evErr := tx.EventRepository().FindByID(reservation.EventID)
-		if evErr == nil {
-			if event.Status != domain.EventStatusPublished {
-				return nil, nil, domain.ErrCheckoutNotPayable
-			}
-		} else if !errors.Is(evErr, domain.ErrEventNotFound) {
-			return nil, nil, evErr
+	if purchaseErr := domain.ValidateEventPurchaseByRepositories(
+		tx.EventRepository(),
+		tx.EventScheduleRepository(),
+		tx.EventSettingRepository(),
+		reservation.EventID,
+		now,
+		u.appLoc(),
+	); purchaseErr != nil {
+		if errors.Is(purchaseErr, domain.ErrInvalidReservationRequest) ||
+			errors.Is(purchaseErr, domain.ErrEventNotPublic) ||
+			errors.Is(purchaseErr, domain.ErrEventNotFound) {
+			u.logger.WarnContext(ctx, "checkout not payable due to event lifecycle or sales window",
+				slog.String("checkout_id", checkoutID.String()),
+				slog.String("event_id", reservation.EventID.String()),
+				slog.String("error", purchaseErr.Error()),
+			)
+			return nil, nil, domain.ErrCheckoutNotPayable
 		}
+		return nil, nil, purchaseErr
 	}
 
 	return checkout, reservation, nil
