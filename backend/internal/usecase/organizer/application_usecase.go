@@ -234,7 +234,7 @@ func (u *ApplicationUsecase) SubmitApplication(
 			u.cleanupUploadedFiles(ctx, uploadedKeys)
 
 			u.logger.Error(
-				"organizer_application_create_failed",
+				"organizer_application_submission_failed",
 				"user_id", userID,
 				"error", err,
 			)
@@ -335,7 +335,7 @@ func (u *ApplicationUsecase) SubmitApplication(
 		if err := u.repository.Update(existing); err != nil {
 			u.cleanupUploadedFiles(ctx, uploadedKeys)
 			u.logger.Error(
-				"organizer_application_resubmit_failed",
+				"organizer_application_submission_failed",
 				"user_id", userID,
 				"application_id", existing.ID,
 				"error", err,
