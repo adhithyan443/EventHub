@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { startGoogleLogin, register } from "../../api/authApi";
+import notify from "../../utils/toast";
 
 import AuthLayout from "../../components/layout/AuthLayout";
 import Input from "../../components/ui/Input";
@@ -108,6 +109,8 @@ export default function RegisterPage() {
                 password: form.password,
             });
 
+            notify.success("Account registered! Please check your email for the OTP.");
+
             navigate("/verify-otp", {
                 replace: true,
                 state: {
@@ -124,6 +127,7 @@ export default function RegisterPage() {
             setErrors({
                 submit: message,
             });
+            notify.error(message);
         } finally {
             setIsSubmitting(false);
         }
@@ -140,7 +144,7 @@ export default function RegisterPage() {
             }
             description="Create your account and start discovering amazing events."
         >
-            <div className="bg-white rounded-lg shadow p-8 w-full max-w-md flex flex-col gap-6">
+            <div className="bg-white rounded-lg shadow p-5 sm:p-8 w-full max-w-md flex flex-col gap-6">
                 <div>
                     <h2 className="font-display text-2xl font-semibold text-ink">
                         Create your account

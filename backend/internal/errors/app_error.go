@@ -49,3 +49,19 @@ func NewNotFoundError(message string) *AppError {
 		HTTPStatus: 404,
 	}
 }
+
+func NewBadGatewayError(message string) *AppError {
+	return &AppError{
+		Code:       "BAD_GATEWAY",
+		Message:    message,
+		HTTPStatus: 502,
+	}
+}
+
+func NewInternalError(message string) *AppError {
+	return &AppError{
+		Code:       "INTERNAL_SERVER_ERROR",
+		Message:    message,
+		HTTPStatus: 500,
+	}
+}

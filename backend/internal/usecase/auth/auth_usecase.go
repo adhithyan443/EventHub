@@ -175,6 +175,27 @@ func (u *AuthUsecase) Register(input RegisterInput) error {
 		return err
 	}
 
+	if u.txManager != nil {
+		txErr := u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+			if err := tx.AcquireEmailAdvisoryLock(input.Email); err != nil {
+				return err
+			}
+			if activeChange, err := tx.EmailChangeRequestRepository().FindByNewEmail(input.Email); err == nil && activeChange != nil {
+				if time.Now().Before(activeChange.OTPExpiresAt) {
+					return appErrors.NewConflictError("email is reserved by another pending request")
+				}
+			}
+			return nil
+		})
+		if txErr != nil {
+			u.logger.Warn(
+				"user_registration_failed",
+				"reason", "email_reserved_by_change_request",
+			)
+			return txErr
+		}
+	}
+
 	pendingRegistration, err := u.pendingRegistrationRepo.FindByEmail(input.Email)
 
 	if err == nil && pendingRegistration != nil {
@@ -338,6 +359,15 @@ func (u *AuthUsecase) Login(input LoginInput) (*domain.User, string, string, err
 		return nil, "", "", appErrors.NewUnauthorizedError("invalid email or password")
 	}
 
+	if user.Status != "ACTIVE" {
+		u.logger.Warn(
+			"user_login_failed",
+			"user_id", user.ID,
+			"reason", "account_inactive",
+		)
+		return nil, "", "", appErrors.NewUnauthorizedError("user account is not active")
+	}
+
 	accessToken, rawRefreshToken, err := u.generateAuthTokens(user)
 	if err != nil {
 		u.logger.Error(
@@ -361,11 +391,11 @@ type RefreshTokenInput struct {
 	RefreshToken string
 }
 
-func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, error) {
+func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, *domain.User, error) {
 	input.RefreshToken = strings.TrimSpace(input.RefreshToken)
 
 	if input.RefreshToken == "" {
-		return "", "", appErrors.NewValidationError("refresh token is required")
+		return "", "", nil, appErrors.NewValidationError("refresh token is required")
 	}
 
 	tokenHash := hashRefreshToken(input.RefreshToken)
@@ -377,14 +407,14 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 				"refresh_token_failed",
 				"reason", "token_not_found",
 			)
-			return "", "", appErrors.NewUnauthorizedError("invalid refresh token")
+			return "", "", nil, appErrors.NewUnauthorizedError("invalid refresh token")
 		}
 
 		u.logger.Error(
 			"refresh_token_failed",
 			"error", err,
 		)
-		return "", "", appErrors.NewUnauthorizedError("invalid refresh token")
+		return "", "", nil, appErrors.NewUnauthorizedError("invalid refresh token")
 	}
 
 	if storedToken.RevokedAt != nil {
@@ -393,7 +423,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", storedToken.UserID,
 			"reason", "token_revoked",
 		)
-		return "", "", appErrors.NewUnauthorizedError("invalid refresh token")
+		return "", "", nil, appErrors.NewUnauthorizedError("invalid refresh token")
 	}
 
 	if time.Now().After(storedToken.ExpiresAt) {
@@ -402,7 +432,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", storedToken.UserID,
 			"reason", "token_expired",
 		)
-		return "", "", appErrors.NewUnauthorizedError("refresh token expired")
+		return "", "", nil, appErrors.NewUnauthorizedError("refresh token expired")
 	}
 
 	user, err := u.userRepo.FindByID(storedToken.UserID)
@@ -413,7 +443,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 				"user_id", storedToken.UserID,
 				"reason", "user_not_found",
 			)
-			return "", "", appErrors.NewUnauthorizedError("invalid refresh token")
+			return "", "", nil, appErrors.NewUnauthorizedError("invalid refresh token")
 		}
 
 		u.logger.Error(
@@ -421,7 +451,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", storedToken.UserID,
 			"error", err,
 		)
-		return "", "", appErrors.NewUnauthorizedError("invalid refresh token")
+		return "", "", nil, appErrors.NewUnauthorizedError("invalid refresh token")
 	}
 
 	if user.Status != "ACTIVE" {
@@ -430,7 +460,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", user.ID,
 			"reason", "account_inactive",
 		)
-		return "", "", appErrors.NewUnauthorizedError("user account is not active")
+		return "", "", nil, appErrors.NewUnauthorizedError("user account is not active")
 	}
 
 	accessToken, err := u.jwtService.GenerateAccessToken(
@@ -444,7 +474,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", user.ID,
 			"error", err,
 		)
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	if err := u.refreshTokenRepo.Revoke(storedToken.ID); err != nil {
@@ -453,7 +483,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", user.ID,
 			"error", err,
 		)
-		return "", "", err
+		return "", "", nil, err
 	}
 	newRefreshToken, err := generateRefreshToken()
 	if err != nil {
@@ -462,7 +492,7 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", user.ID,
 			"error", err,
 		)
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	now := time.Now()
@@ -481,15 +511,16 @@ func (u *AuthUsecase) RefreshToken(input RefreshTokenInput) (string, string, err
 			"user_id", user.ID,
 			"error", err,
 		)
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	u.logger.Info(
 		"refresh_token_rotated",
 		"user_id", user.ID,
+		"role", user.Role,
 	)
 
-	return accessToken, newRefreshToken, nil
+	return accessToken, newRefreshToken, user, nil
 }
 
 type LogoutInput struct {
@@ -653,6 +684,29 @@ func (u *AuthUsecase) VerifyOTP(input VerifyOTPInput) (*domain.User, error) {
 	}
 
 	err = u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+		if err := tx.AcquireEmailAdvisoryLock(pendingRegistration.Email); err != nil {
+			return err
+		}
+
+		existingUser, err := tx.UserRepository().FindByEmail(pendingRegistration.Email)
+		if err == nil && existingUser != nil {
+			return appErrors.NewConflictError("email already exists")
+		}
+		if err != nil && !errors.Is(err, domain.ErrUserNotFound) {
+			return err
+		}
+
+		activeChange, err := tx.EmailChangeRequestRepository().FindByNewEmail(pendingRegistration.Email)
+		if err == nil && activeChange != nil {
+			if time.Now().Before(activeChange.OTPExpiresAt) {
+				return appErrors.NewConflictError("email is reserved by another pending request")
+			}
+			if delErr := tx.EmailChangeRequestRepository().DeleteByID(activeChange.ID); delErr != nil {
+				return delErr
+			}
+		} else if err != nil && !errors.Is(err, domain.ErrEmailChangeRequestNotFound) {
+			return err
+		}
 
 		if err := tx.UserRepository().Create(newUser); err != nil {
 			return err
@@ -1007,23 +1061,73 @@ func (u *AuthUsecase) HandleGoogleCallback(
 
 		now := time.Now()
 
-		user = &domain.User{
-			ID:           uuid.New(),
-			FullName:     strings.TrimSpace(googleUser.Name),
-			Email:        email,
-			ProfileImage: googleUser.AvatarURL,
-			Role:         "CUSTOMER",
-			Status:       "ACTIVE",
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}
+		var createdUser *domain.User
+		if u.txManager != nil {
+			txErr := u.txManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+				if err := tx.AcquireEmailAdvisoryLock(email); err != nil {
+					return err
+				}
 
-		if err := u.userRepo.Create(user); err != nil {
-			u.logger.Error(
-				"google_oauth_failed",
-				"error", err,
-			)
-			return nil, "", "", err
+				if existing, err := tx.UserRepository().FindByEmail(email); err == nil && existing != nil {
+					createdUser = existing
+					return nil
+				}
+
+				if activeChange, err := tx.EmailChangeRequestRepository().FindByNewEmail(email); err == nil && activeChange != nil {
+					if time.Now().Before(activeChange.OTPExpiresAt) {
+						return appErrors.NewConflictError("email is currently reserved by a pending email-change request")
+					}
+					_ = tx.EmailChangeRequestRepository().DeleteByID(activeChange.ID)
+				}
+
+				if pendingReg, err := tx.PendingRegistrationRepository().FindByEmail(email); err == nil && pendingReg != nil {
+					_ = tx.PendingRegistrationRepository().Delete(pendingReg.ID)
+				}
+
+				newUser := &domain.User{
+					ID:           uuid.New(),
+					FullName:     strings.TrimSpace(googleUser.Name),
+					Email:        email,
+					ProfileImage: googleUser.AvatarURL,
+					Role:         "CUSTOMER",
+					Status:       "ACTIVE",
+					CreatedAt:    now,
+					UpdatedAt:    now,
+				}
+
+				if err := tx.UserRepository().Create(newUser); err != nil {
+					return err
+				}
+				createdUser = newUser
+				return nil
+			})
+			if txErr != nil {
+				u.logger.Error(
+					"google_oauth_failed",
+					"error", txErr,
+				)
+				return nil, "", "", txErr
+			}
+			user = createdUser
+		} else {
+			user = &domain.User{
+				ID:           uuid.New(),
+				FullName:     strings.TrimSpace(googleUser.Name),
+				Email:        email,
+				ProfileImage: googleUser.AvatarURL,
+				Role:         "CUSTOMER",
+				Status:       "ACTIVE",
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}
+
+			if err := u.userRepo.Create(user); err != nil {
+				u.logger.Error(
+					"google_oauth_failed",
+					"error", err,
+				)
+				return nil, "", "", err
+			}
 		}
 
 		u.logger.Info(

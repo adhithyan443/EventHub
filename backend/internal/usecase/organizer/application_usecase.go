@@ -1,37 +1,146 @@
 package organizer
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	appErrors "github.com/adhithyan443/EventHub/backend/internal/errors"
 	"github.com/adhithyan443/EventHub/backend/internal/service/encryption"
+	"github.com/adhithyan443/EventHub/backend/internal/service/storage"
 	"github.com/google/uuid"
 )
 
 type ApplicationUsecase struct {
 	repository        domain.OrganizerApplicationRepository
+	organizerRepo     domain.OrganizerRepository
+	profileRepo       domain.OrganizerProfileRepository
+	addressRepo       domain.OrganizerAddressRepository
 	encryptionService *encryption.Service
+	storageService    *storage.S3Service
 	logger            *slog.Logger
 }
 
 func NewApplicationUsecase(
 	repository domain.OrganizerApplicationRepository,
+	organizerRepo domain.OrganizerRepository,
+	profileRepo domain.OrganizerProfileRepository,
+	addressRepo domain.OrganizerAddressRepository,
 	encryptionService *encryption.Service,
+	storageService *storage.S3Service,
 	logger *slog.Logger,
 ) *ApplicationUsecase {
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &ApplicationUsecase{
 		repository:        repository,
+		organizerRepo:     organizerRepo,
+		profileRepo:       profileRepo,
+		addressRepo:       addressRepo,
 		encryptionService: encryptionService,
+		storageService:    storageService,
 		logger:            logger,
 	}
 }
 
+func (u *ApplicationUsecase) uploadApplicationFile(
+	ctx context.Context,
+	submissionID uuid.UUID,
+	file io.Reader,
+	contentType string,
+	fileType string,
+) (string, error) {
+	if file == nil {
+		return "", fmt.Errorf("%s file is required", fileType)
+	}
+
+	if u.storageService == nil {
+		return "", fmt.Errorf("storage service is not configured")
+	}
+
+	var extension string
+
+	switch contentType {
+	case "application/pdf":
+		extension = ".pdf"
+	case "image/jpeg":
+		extension = ".jpg"
+	case "image/png":
+		extension = ".png"
+	case "image/webp":
+		extension = ".webp"
+	default:
+		return "", fmt.Errorf("unsupported %s file type", fileType)
+	}
+
+	if fileType == "verification-document" && contentType == "image/webp" {
+		return "", fmt.Errorf("unsupported verification document type")
+	}
+
+	key := filepath.ToSlash(filepath.Join(
+		"organizer-applications",
+		submissionID.String(),
+		fileType+extension,
+	))
+
+	if err := u.storageService.Upload(ctx, key, file, contentType); err != nil {
+		u.logger.Error(
+			"organizer_application_file_upload_failed",
+			"file_type", fileType,
+			"error", err,
+		)
+		return "", fmt.Errorf("failed to upload %s", fileType)
+	}
+
+	u.logger.Info(
+		"organizer_application_file_uploaded",
+		"file_type", fileType,
+		"object_key", key,
+	)
+
+	return key, nil
+}
+
+func (u *ApplicationUsecase) cleanupUploadedFiles(
+	ctx context.Context,
+	keys []string,
+) {
+	if u.storageService == nil {
+		return
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		10*time.Second,
+	)
+	defer cancel()
+
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+
+		if err := u.storageService.Delete(cleanupCtx, key); err != nil {
+			u.logger.Error(
+				"organizer_application_file_cleanup_failed",
+				"object_key", key,
+				"error", err,
+			)
+		}
+	}
+}
+
 func (u *ApplicationUsecase) SubmitApplication(
+	ctx context.Context,
 	userID uuid.UUID,
 	input SubmitApplicationInput,
 ) error {
@@ -57,6 +166,8 @@ func (u *ApplicationUsecase) SubmitApplication(
 		return fmt.Errorf("failed to secure account information")
 	}
 
+	accountNumberLast4 := getAccountNumberLast4(input.AccountNumber)
+
 	existing, err := u.repository.FindByUserID(userID)
 
 	if err != nil && !errors.Is(err, domain.ErrOrganizerApplicationNotFound) {
@@ -75,20 +186,58 @@ func (u *ApplicationUsecase) SubmitApplication(
 		Create the first application with PENDING status.
 	*/
 	if errors.Is(err, domain.ErrOrganizerApplicationNotFound) {
+		if input.VerificationDocumentReader == nil {
+			return appErrors.NewValidationError("verification document is required")
+		}
 
 		application := u.buildApplication(
 			userID,
 			input,
 			encryptedAccountNumber,
+			accountNumberLast4,
 		)
 
+		uploadedKeys := make([]string, 0, 2)
+
+		documentKey, err := u.uploadApplicationFile(
+			ctx,
+			application.ID,
+			input.VerificationDocumentReader,
+			input.VerificationDocumentType,
+			"verification-document",
+		)
+		if err != nil {
+			return err
+		}
+		uploadedKeys = append(uploadedKeys, documentKey)
+
+		application.VerificationDocumentURL = documentKey
+
+		if input.LogoReader != nil {
+			logoKey, err := u.uploadApplicationFile(
+				ctx,
+				application.ID,
+				input.LogoReader,
+				input.LogoContentType,
+				"logo",
+			)
+			if err != nil {
+				u.cleanupUploadedFiles(ctx, uploadedKeys)
+				return err
+			}
+
+			uploadedKeys = append(uploadedKeys, logoKey)
+			application.LogoURL = logoKey
+		}
+
 		if err := u.repository.Create(application); err != nil {
+			u.cleanupUploadedFiles(ctx, uploadedKeys)
+
 			u.logger.Error(
 				"organizer_application_submission_failed",
 				"user_id", userID,
 				"error", err,
 			)
-
 			return fmt.Errorf("failed to create organizer application: %w", err)
 		}
 
@@ -127,10 +276,46 @@ func (u *ApplicationUsecase) SubmitApplication(
 
 	case domain.ApplicationRejected:
 
+		uploadedKeys := make([]string, 0, 2)
+
+		if input.VerificationDocumentReader != nil {
+			documentKey, err := u.uploadApplicationFile(
+				ctx,
+				existing.ID,
+				input.VerificationDocumentReader,
+				input.VerificationDocumentType,
+				"verification-document",
+			)
+			if err != nil {
+				return err
+			}
+			uploadedKeys = append(uploadedKeys, documentKey)
+			existing.VerificationDocumentURL = documentKey
+		} else if strings.TrimSpace(existing.VerificationDocumentURL) == "" {
+			return appErrors.NewValidationError("verification document is required")
+		}
+
+		if input.LogoReader != nil {
+			logoKey, err := u.uploadApplicationFile(
+				ctx,
+				existing.ID,
+				input.LogoReader,
+				input.LogoContentType,
+				"logo",
+			)
+			if err != nil {
+				u.cleanupUploadedFiles(ctx, uploadedKeys)
+				return err
+			}
+			uploadedKeys = append(uploadedKeys, logoKey)
+			existing.LogoURL = logoKey
+		}
+
 		encryptedAccountNumber, err := u.encryptionService.Encrypt(
 			input.AccountNumber,
 		)
 		if err != nil {
+			u.cleanupUploadedFiles(ctx, uploadedKeys)
 			u.logger.Error(
 				"organizer_application_account_encryption_failed",
 				"user_id", userID,
@@ -141,12 +326,14 @@ func (u *ApplicationUsecase) SubmitApplication(
 			return fmt.Errorf("failed to secure account information")
 		}
 
-		updateApplication(existing, input, encryptedAccountNumber)
+		accountNumberLast4 := getAccountNumberLast4(input.AccountNumber)
+		updateApplication(existing, input, encryptedAccountNumber, accountNumberLast4)
 
 		existing.Status = domain.ApplicationPending
 		existing.RejectionReason = ""
 
 		if err := u.repository.Update(existing); err != nil {
+			u.cleanupUploadedFiles(ctx, uploadedKeys)
 			u.logger.Error(
 				"organizer_application_submission_failed",
 				"user_id", userID,
@@ -181,6 +368,7 @@ func (u *ApplicationUsecase) buildApplication(
 	userID uuid.UUID,
 	input SubmitApplicationInput,
 	encryptedAccountNumber string,
+	accountNumberLast4 string,
 ) *domain.OrganizerApplication {
 	return &domain.OrganizerApplication{
 		ID:     uuid.New(),
@@ -224,6 +412,7 @@ func (u *ApplicationUsecase) buildApplication(
 		),
 
 		AccountNumberEncrypted: encryptedAccountNumber,
+		AccountNumberLast4:     accountNumberLast4,
 
 		IFSCCode: strings.ToUpper(
 			strings.TrimSpace(input.IFSCCode),
@@ -245,6 +434,7 @@ func updateApplication(
 	application *domain.OrganizerApplication,
 	input SubmitApplicationInput,
 	encryptedAccountNumber string,
+	accountNumberLast4 string,
 ) {
 	application.BusinessName = strings.TrimSpace(
 		input.BusinessName,
@@ -284,18 +474,23 @@ func updateApplication(
 
 	// TODO: Encrypt before storing.
 	application.AccountNumberEncrypted = encryptedAccountNumber
+	application.AccountNumberLast4 = accountNumberLast4
 
 	application.IFSCCode = strings.ToUpper(
 		strings.TrimSpace(input.IFSCCode),
 	)
 
-	application.LogoURL = strings.TrimSpace(
-		input.LogoURL,
-	)
+	if input.LogoURL != "" {
+		application.LogoURL = strings.TrimSpace(
+			input.LogoURL,
+		)
+	}
 
-	application.VerificationDocumentURL = strings.TrimSpace(
-		input.VerificationDocumentURL,
-	)
+	if input.VerificationDocumentURL != "" {
+		application.VerificationDocumentURL = strings.TrimSpace(
+			input.VerificationDocumentURL,
+		)
+	}
 
 	application.AddressLine = strings.TrimSpace(
 		input.AddressLine,
@@ -344,13 +539,96 @@ type OrganizerApplicationResponse struct {
 }
 
 func (u *ApplicationUsecase) GetApplication(
+	ctx context.Context,
 	userID uuid.UUID,
 ) (*OrganizerApplicationResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	application, err := u.repository.FindByUserID(userID)
 	if err != nil {
-
 		if errors.Is(err, domain.ErrOrganizerApplicationNotFound) {
+			// When an application is approved by an administrator, the application record
+			// is deleted from organizer_applications and transferred to permanent organizer records.
+			// Fall back to checking the organizer repository for an existing active organizer.
+			if u.organizerRepo != nil {
+				organizer, orgErr := u.organizerRepo.FindByUserID(userID)
+				if orgErr != nil {
+					if errors.Is(orgErr, domain.ErrOrganizerNotFound) {
+						return nil, appErrors.NewNotFoundError(
+							"organizer application not found",
+						)
+					}
+
+					u.logger.Error(
+						"organizer_application_fallback_check_failed",
+						slog.String("user_id", userID.String()),
+						slog.String("error", orgErr.Error()),
+					)
+					return nil, fmt.Errorf("failed to verify organizer status")
+				}
+
+				if organizer != nil && strings.EqualFold(strings.TrimSpace(organizer.Status), "ACTIVE") {
+					u.logger.Info(
+						"organizer_application_fallback_approved",
+						slog.String("user_id", userID.String()),
+						slog.String("organizer_id", organizer.ID.String()),
+					)
+
+					resp := &OrganizerApplicationResponse{
+						ID:        organizer.ID,
+						Status:    string(domain.ApplicationApproved),
+						CreatedAt: organizer.CreatedAt,
+						UpdatedAt: organizer.UpdatedAt,
+					}
+
+					// Enrich with organizer profile details if available
+					if u.profileRepo != nil {
+						profile, profErr := u.profileRepo.FindByOrganizerID(organizer.ID)
+						if profErr == nil && profile != nil {
+							resp.BusinessName = profile.BusinessName
+							resp.BusinessType = profile.BusinessType
+							resp.BusinessDescription = profile.Description
+							resp.Website = profile.Website
+							resp.ContactPhone = profile.Phone
+							resp.GSTNumber = profile.GSTNumber
+							resp.PANNumber = profile.PANNumber
+
+							if profile.LogoURL != "" && u.storageService != nil {
+								presigned, err := u.storageService.GetPresignedURL(ctx, profile.LogoURL)
+								if err == nil {
+									resp.LogoURL = presigned
+								}
+							}
+						}
+					}
+
+					// Enrich with organizer address details if available
+					if u.addressRepo != nil {
+						address, addrErr := u.addressRepo.FindByOrganizerID(organizer.ID)
+						if addrErr == nil && address != nil {
+							resp.AddressLine = address.AddressLine
+							resp.City = address.City
+							resp.State = address.State
+							resp.Country = address.Country
+							resp.PostalCode = address.PostalCode
+						}
+					}
+
+					return resp, nil
+				}
+
+				if organizer != nil {
+					u.logger.Warn(
+						"organizer_application_fallback_inactive",
+						slog.String("user_id", userID.String()),
+						slog.String("organizer_id", organizer.ID.String()),
+						slog.String("status", organizer.Status),
+					)
+				}
+			}
+
 			return nil, appErrors.NewNotFoundError(
 				"organizer application not found",
 			)
@@ -363,6 +641,34 @@ func (u *ApplicationUsecase) GetApplication(
 		)
 
 		return nil, fmt.Errorf("failed to fetch organizer application")
+	}
+
+	logoURL := application.LogoURL
+	if logoURL != "" && u.storageService != nil {
+		presigned, err := u.storageService.GetPresignedURL(ctx, logoURL)
+		if err != nil {
+			u.logger.Error(
+				"organizer_application_logo_url_failed",
+				"user_id", userID,
+				"error", err,
+			)
+			return nil, fmt.Errorf("failed to generate organizer logo URL")
+		}
+		logoURL = presigned
+	}
+
+	documentURL := application.VerificationDocumentURL
+	if documentURL != "" && u.storageService != nil {
+		presigned, err := u.storageService.GetPresignedURL(ctx, documentURL)
+		if err != nil {
+			u.logger.Error(
+				"organizer_application_document_url_failed",
+				"user_id", userID,
+				"error", err,
+			)
+			return nil, fmt.Errorf("failed to generate verification document URL")
+		}
+		documentURL = presigned
 	}
 
 	return &OrganizerApplicationResponse{
@@ -382,8 +688,8 @@ func (u *ApplicationUsecase) GetApplication(
 		IFSCCode:                application.IFSCCode,
 		GSTNumber:               application.GSTNumber,
 		PANNumber:               application.PANNumber,
-		LogoURL:                 application.LogoURL,
-		VerificationDocumentURL: application.VerificationDocumentURL,
+		LogoURL:                 logoURL,
+		VerificationDocumentURL: documentURL,
 		Status:                  string(application.Status),
 		RejectionReason:         application.RejectionReason,
 		CreatedAt:               application.CreatedAt,
@@ -392,9 +698,14 @@ func (u *ApplicationUsecase) GetApplication(
 }
 
 func (u *AdminApplicationUsecase) RejectApplication(
+	ctx context.Context,
 	id uuid.UUID,
 	reason string,
+	adminID uuid.UUID,
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	reason = strings.TrimSpace(reason)
 
@@ -402,6 +713,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 		u.logger.Warn(
 			"admin_organizer_application_rejection_failed",
 			"application_id", id,
+			"admin_id", adminID,
 			"reason", "empty_rejection_reason",
 		)
 		return appErrors.NewValidationError(
@@ -415,6 +727,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 			u.logger.Warn(
 				"admin_organizer_application_rejection_failed",
 				"application_id", id,
+				"admin_id", adminID,
 				"reason", "application_not_found",
 			)
 			return appErrors.NewNotFoundError(
@@ -425,6 +738,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 		u.logger.Error(
 			"admin_organizer_application_rejection_find_failed",
 			"application_id", id,
+			"admin_id", adminID,
 			"error", err,
 		)
 
@@ -437,6 +751,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 		u.logger.Warn(
 			"admin_organizer_application_rejection_failed",
 			"application_id", id,
+			"admin_id", adminID,
 			"reason", "application_not_pending",
 			"status", application.Status,
 		)
@@ -453,6 +768,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 		u.logger.Error(
 			"admin_organizer_application_rejection_update_failed",
 			"application_id", id,
+			"admin_id", adminID,
 			"error", err,
 		)
 
@@ -465,6 +781,7 @@ func (u *AdminApplicationUsecase) RejectApplication(
 		"admin_organizer_application_rejected",
 		"application_id", id,
 		"user_id", application.UserID,
+		"admin_id", adminID,
 	)
 
 	return nil

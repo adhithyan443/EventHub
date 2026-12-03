@@ -6,6 +6,7 @@ import PasswordInput from "../../components/ui/PasswordInput";
 import PasswordStrength from "../../components/ui/PasswordStrength";
 import Button from "../../components/ui/Button";
 import { resetPassword } from "../../api/authApi";
+import notify from "../../utils/toast";
 
 export default function ResetPasswordPage() {
     // Gets the reset token from the link received through email.
@@ -59,15 +60,12 @@ export default function ResetPasswordPage() {
         try {
             setLoading(true);
             setErrors({});
-            // setSuccess("");
 
             const response = await resetPassword(token, password);
 
             console.log("Password reset successful:", response);
 
-            // setSuccess(
-            //     "Password reset successfully. Redirecting to login..."
-            // );
+            notify.success("Password reset successfully! Redirecting to login...");
 
             setTimeout(() => {
                 navigate("/login");
@@ -83,6 +81,7 @@ export default function ResetPasswordPage() {
             setErrors({
                 general: message,
             });
+            notify.error(message);
         } finally {
             setLoading(false);
         }
@@ -99,7 +98,7 @@ export default function ResetPasswordPage() {
             }
             description="Create a new password for your EventHub account."
         >
-            <div className="bg-white rounded-lg shadow p-8 w-full max-w-md flex flex-col gap-6">
+            <div className="bg-white rounded-lg shadow p-5 sm:p-8 w-full max-w-md flex flex-col gap-6">
 
                 <div>
                     <h2 className="font-display text-2xl font-semibold text-ink">

@@ -4,6 +4,7 @@ import AuthLayout from "../../components/layout/AuthLayout";
 import Input from "../../components/ui/Input";
 import Button from "../../components/ui/Button";
 import { forgotPassword } from "../../api/authApi";
+import notify from "../../utils/toast";
 
 export default function ForgotPasswordPage() {
     const [email, setEmail] = useState("");
@@ -32,14 +33,17 @@ export default function ForgotPasswordPage() {
             console.log("Forgot password response:", response);
 
             setMessage(response.message);
+            notify.success(response.message || "Password reset instructions sent to your email.");
 
         } catch (error) {
             console.error("Forgot password failed:", error);
 
-            setError(
+            const errorMsg =
                 error.response?.data?.message ||
-                "Unable to process your request. Please try again."
-            );
+                "Unable to process your request. Please try again.";
+
+            setError(errorMsg);
+            notify.error(errorMsg);
         } finally {
             setLoading(false);
         }
@@ -56,7 +60,7 @@ export default function ForgotPasswordPage() {
             }
             description="Reset your EventHub password and get back to discovering amazing events."
         >
-            <div className="bg-white rounded-lg shadow p-8 w-full max-w-md flex flex-col gap-6">
+            <div className="bg-white rounded-lg shadow p-5 sm:p-8 w-full max-w-md flex flex-col gap-6">
 
                 <div>
                     <h2 className="font-display text-2xl font-semibold text-ink">

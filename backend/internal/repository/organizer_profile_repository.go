@@ -3,6 +3,7 @@ package repository
 import (
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	"github.com/adhithyan443/EventHub/backend/internal/repository/models"
@@ -74,6 +75,50 @@ func (r *OrganizerProfileRepository) FindByOrganizerID(
 	}
 
 	return modelToOrganizerProfile(&model), nil
+}
+
+func (r *OrganizerProfileRepository) Update(
+	profile *domain.OrganizerProfile,
+) error {
+	now := time.Now().UTC()
+	updates := map[string]interface{}{
+		"business_name": profile.BusinessName,
+		"business_type": profile.BusinessType,
+		"description":  profile.Description,
+		"phone":        profile.Phone,
+		"email":        profile.Email,
+		"website":      profile.Website,
+		"logo_url":     profile.LogoURL,
+		"updated_at":   now,
+	}
+
+	result := r.db.Model(&models.OrganizerProfileModel{}).
+		Where("id = ? AND organizer_id = ?", profile.ID, profile.OrganizerID).
+		Updates(updates)
+
+	if result.Error != nil {
+		r.logger.Error(
+			"organizer_profile_update_failed",
+			"organizer_id", profile.OrganizerID,
+			"organizer_profile_id", profile.ID,
+			"error", result.Error,
+		)
+		return result.Error
+	}
+
+	if result.RowsAffected == 0 {
+		return domain.ErrOrganizerProfileNotFound
+	}
+
+	profile.UpdatedAt = now
+
+	r.logger.Info(
+		"organizer_profile_updated",
+		"organizer_id", profile.OrganizerID,
+		"organizer_profile_id", profile.ID,
+	)
+
+	return nil
 }
 
 func organizerProfileToModel(

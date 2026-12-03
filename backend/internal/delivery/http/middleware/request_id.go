@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -13,6 +14,9 @@ func RequestID() gin.HandlerFunc {
 
 		ctx.Set(RequestIDKey, requestID)
 		ctx.Header("X-Request-ID", requestID)
+		if ctx.Request != nil {
+			ctx.Request = ctx.Request.WithContext(logger.WithRequestID(ctx.Request.Context(), requestID))
+		}
 
 		ctx.Next()
 	}

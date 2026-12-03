@@ -1,6 +1,7 @@
 package organizer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,20 +12,32 @@ import (
 	"github.com/google/uuid"
 )
 
+type StoragePresigner interface {
+	GetPresignedURL(ctx context.Context, key string) (string, error)
+}
+
 type AdminApplicationUsecase struct {
 	repository         domain.OrganizerApplicationRepository
 	transactionManager domain.TransactionManager
+	storageService     StoragePresigner
 	logger             *slog.Logger
 }
 
 func NewAdminApplicationUsecase(
 	repository domain.OrganizerApplicationRepository,
 	transactionManager domain.TransactionManager,
+	storageService StoragePresigner,
 	logger *slog.Logger,
 ) *AdminApplicationUsecase {
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &AdminApplicationUsecase{
 		repository:         repository,
 		transactionManager: transactionManager,
+		storageService:     storageService,
 		logger:             logger,
 	}
 }
@@ -100,9 +113,14 @@ func (u *AdminApplicationUsecase) ListApplications(
 // }
 
 // GetApplication retrieves a single organizer application for admin review.
+
 func (u *AdminApplicationUsecase) GetApplication(
+	ctx context.Context,
 	id uuid.UUID,
 ) (*domain.OrganizerApplication, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	application, err := u.repository.FindByID(id)
 	if err != nil {
@@ -121,10 +139,65 @@ func (u *AdminApplicationUsecase) GetApplication(
 			"application_id", id,
 			"error", err,
 		)
-
 		return nil, fmt.Errorf(
 			"failed to retrieve organizer application",
 		)
+	}
+
+	// Generate a temporary URL for the private logo object.
+	if strings.TrimSpace(application.LogoURL) != "" {
+		if u.storageService == nil {
+			u.logger.Error(
+				"admin_organizer_application_logo_url_failed",
+				"application_id", id,
+				"error", "storage service is not configured",
+			)
+			return nil, fmt.Errorf("failed to generate organizer logo URL")
+		}
+
+		logoURL, err := u.storageService.GetPresignedURL(
+			ctx,
+			application.LogoURL,
+		)
+		if err != nil {
+			u.logger.Error(
+				"admin_organizer_application_logo_url_failed",
+				"application_id", id,
+				"error", err,
+			)
+			return nil, fmt.Errorf("failed to generate organizer logo URL")
+		}
+		application.LogoURL = logoURL
+	}
+
+	// Generate a temporary URL for the private verification document.
+	if strings.TrimSpace(application.VerificationDocumentURL) != "" {
+		if u.storageService == nil {
+			u.logger.Error(
+				"admin_organizer_application_document_url_failed",
+				"application_id", id,
+				"error", "storage service is not configured",
+			)
+			return nil, fmt.Errorf(
+				"failed to generate verification document URL",
+			)
+		}
+
+		documentURL, err := u.storageService.GetPresignedURL(
+			ctx,
+			application.VerificationDocumentURL,
+		)
+		if err != nil {
+			u.logger.Error(
+				"admin_organizer_application_document_url_failed",
+				"application_id", id,
+				"error", err,
+			)
+			return nil, fmt.Errorf(
+				"failed to generate verification document URL",
+			)
+		}
+		application.VerificationDocumentURL = documentURL
 	}
 
 	u.logger.Info(
@@ -135,7 +208,15 @@ func (u *AdminApplicationUsecase) GetApplication(
 	return application, nil
 }
 
-func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
+func (u *AdminApplicationUsecase) ApproveApplication(
+	ctx context.Context,
+	id uuid.UUID,
+	adminID uuid.UUID,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	return u.transactionManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
 
 		application, err := tx.OrganizerApplicationRepository().FindByID(id)
@@ -144,6 +225,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 				u.logger.Warn(
 					"admin_organizer_application_approval_failed",
 					"application_id", id,
+					"admin_id", adminID,
 					"reason", "application_not_found",
 				)
 				return appErrors.NewNotFoundError("organizer application not found")
@@ -152,6 +234,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 			u.logger.Error(
 				"admin_organizer_application_approval_find_failed",
 				"application_id", id,
+				"admin_id", adminID,
 				"error", err,
 			)
 			return fmt.Errorf("failed to retrieve organizer application")
@@ -162,6 +245,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 			u.logger.Warn(
 				"admin_organizer_application_approval_failed",
 				"application_id", id,
+				"admin_id", adminID,
 				"reason", "application_not_pending",
 				"status", application.Status,
 			)
@@ -177,6 +261,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 				u.logger.Warn(
 					"admin_organizer_application_approval_failed",
 					"application_id", id,
+					"admin_id", adminID,
 					"user_id", application.UserID,
 					"reason", "user_not_found",
 				)
@@ -186,6 +271,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 			u.logger.Error(
 				"admin_organizer_application_user_find_failed",
 				"application_id", id,
+				"admin_id", adminID,
 				"user_id", application.UserID,
 				"error", err,
 			)
@@ -263,6 +349,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 			BankName:               application.BankName,
 			AccountHolderName:      application.AccountHolderName,
 			AccountNumberEncrypted: application.AccountNumberEncrypted,
+			AccountNumberLast4:     application.AccountNumberLast4,
 			IFSCCode:               application.IFSCCode,
 		}
 
@@ -306,6 +393,7 @@ func (u *AdminApplicationUsecase) ApproveApplication(id uuid.UUID) error {
 			"application_id", id,
 			"user_id", application.UserID,
 			"organizer_id", organizer.ID,
+			"admin_id", adminID,
 		)
 
 		return nil

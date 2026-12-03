@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import ReviewPanel from "../../components/admin/ReviewPanel";
 import RejectModal from "../../components/admin/RejectModal";
+import ApproveModal from "../../components/admin/ApproveModal";
 import {
   getOrganizerApplications,
   getOrganizerApplicationById,
   approveOrganizerApplication,
   rejectOrganizerApplication,
 } from "../../api/adminOrganizerApi";
+import notify from "../../utils/toast";
 
 const statusColors = {
   PENDING: "bg-[#fef3c7] text-[#92400e]",
@@ -34,6 +36,9 @@ export default function AdminApplicationsPage() {
 
   // Application selected for rejection.
   const [rejectTarget, setRejectTarget] = useState(null);
+
+  // Application selected for approval confirmation.
+  const [approveTarget, setApproveTarget] = useState(null);
 
   // Current backend page.
   const [page, setPage] = useState(1);
@@ -115,6 +120,7 @@ export default function AdminApplicationsPage() {
     try {
       setDetailsLoading(true);
       setError("");
+      setReviewApp({ ...application, _detailsLoading: true });
 
       const response = await getOrganizerApplicationById(
         application.id
@@ -127,9 +133,15 @@ export default function AdminApplicationsPage() {
         err
       );
 
-      setError(
+      const errorMessage =
         err.response?.data?.message ||
-        "Failed to load application details."
+        "Failed to load application details.";
+
+      setError(errorMessage);
+      setReviewApp((prev) =>
+        prev && prev.id === application.id
+          ? { ...prev, _detailsLoading: false, _loadError: errorMessage }
+          : null
       );
     } finally {
       setDetailsLoading(false);
@@ -146,6 +158,7 @@ export default function AdminApplicationsPage() {
 
       await approveOrganizerApplication(id);
 
+      setApproveTarget(null);
       setReviewApp(null);
 
       // Remove the approved application from the current list.
@@ -154,16 +167,18 @@ export default function AdminApplicationsPage() {
       );
 
       setTotal((prev) => Math.max(0, prev - 1));
+      notify.success("Organizer application approved successfully.");
     } catch (err) {
       console.error(
         "Failed to approve organizer application:",
         err
       );
 
-      setError(
+      const errorMsg =
         err.response?.data?.message ||
-        "Failed to approve organizer application."
-      );
+        "Failed to approve organizer application.";
+      setError(errorMsg);
+      notify.error(errorMsg);
     } finally {
       setActionLoading(false);
     }
@@ -190,16 +205,18 @@ export default function AdminApplicationsPage() {
       );
 
       setTotal((prev) => Math.max(0, prev - 1));
+      notify.success("Organizer application rejected.");
     } catch (err) {
       console.error(
         "Failed to reject organizer application:",
         err
       );
 
-      setError(
+      const errorMsg =
         err.response?.data?.message ||
-        "Failed to reject organizer application."
-      );
+        "Failed to reject organizer application.";
+      setError(errorMsg);
+      notify.error(errorMsg);
     } finally {
       setActionLoading(false);
     }
@@ -233,6 +250,7 @@ export default function AdminApplicationsPage() {
       app.id?.toLowerCase().includes(query) ||
       app.business_name?.toLowerCase().includes(query) ||
       app.applicant_name?.toLowerCase().includes(query) ||
+      app.applicant_email?.toLowerCase().includes(query) ||
       app.business_type?.toLowerCase().includes(query) ||
       app.phone?.toLowerCase().includes(query)
     );
@@ -304,7 +322,7 @@ export default function AdminApplicationsPage() {
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-white w-full">
       {/* Page Header */}
-      <div className="px-6 py-4 border-b border-[#dce2f7] flex items-center justify-between shrink-0">
+      <div className="px-4 sm:px-6 py-4 border-b border-[#dce2f7] flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-[#141b2b] text-xl font-bold tracking-tight">
             Organizer Applications
@@ -318,9 +336,9 @@ export default function AdminApplicationsPage() {
         <button
           type="button"
           onClick={() =>
-            alert("Exporting applications data...")
+            notify.info("Exporting applications data...")
           }
-          className="bg-[#f9f9ff] border border-[#bcc9c6] text-[#141b2b] text-sm font-semibold px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-[#eef0fb] transition-colors cursor-pointer"
+          className="bg-[#f9f9ff] border border-[#bcc9c6] text-[#141b2b] text-sm font-semibold px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-[#eef0fb] transition-colors cursor-pointer self-start sm:self-auto shrink-0"
         >
           <svg
             width="12"
@@ -339,7 +357,7 @@ export default function AdminApplicationsPage() {
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto p-6 space-y-5">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
         {/* API Error */}
         {error && (
           <div className="flex items-center justify-between rounded-lg border border-[#ffdad6] bg-[#fff5f4] px-4 py-3">
@@ -679,8 +697,8 @@ export default function AdminApplicationsPage() {
           </div>
 
           {/* Pagination Footer */}
-          <div className="flex items-center justify-between px-4 py-3 border-t border-[rgba(188,201,198,0.3)] bg-white">
-            <span className="text-[#3d4947] text-sm">
+          <div className="flex flex-col sm:flex-row items-center justify-between px-4 py-3 border-t border-[rgba(188,201,198,0.3)] bg-white gap-3">
+            <span className="text-[#3d4947] text-sm text-center sm:text-left">
               Showing{" "}
               {total === 0
                 ? 0
@@ -749,8 +767,27 @@ export default function AdminApplicationsPage() {
             setRejectTarget(reviewApp)
           }
           onApprove={() =>
-            handleApprove(reviewApp.id)
+            setApproveTarget(reviewApp)
           }
+        />
+      )}
+
+      {/* Approve Confirmation Modal */}
+      {approveTarget && (
+        <ApproveModal
+          appId={approveTarget.id}
+          businessName={
+            approveTarget.business_name ||
+            approveTarget.businessName ||
+            "Organizer Application"
+          }
+          actionLoading={actionLoading}
+          onConfirm={() =>
+            handleApprove(approveTarget.id)
+          }
+          onCancel={() => {
+            if (!actionLoading) setApproveTarget(null);
+          }}
         />
       )}
 
@@ -759,7 +796,9 @@ export default function AdminApplicationsPage() {
         <RejectModal
           appId={rejectTarget.id}
           businessName={
-            rejectTarget.business_name
+            rejectTarget.business_name ||
+            rejectTarget.businessName ||
+            "Organizer Application"
           }
           actionLoading={actionLoading}
           onConfirm={(reason) =>
@@ -768,9 +807,9 @@ export default function AdminApplicationsPage() {
               reason
             )
           }
-          onCancel={() =>
-            setRejectTarget(null)
-          }
+          onCancel={() => {
+            if (!actionLoading) setRejectTarget(null);
+          }}
         />
       )}
     </div>
