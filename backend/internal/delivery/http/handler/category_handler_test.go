@@ -229,6 +229,24 @@ func TestCategoryHandler_PublicGetCategories_OnlyActive(t *testing.T) {
 	if resp.Data.Categories[0].Name != "Active Category" {
 		t.Errorf("expected 'Active Category', got '%s'", resp.Data.Categories[0].Name)
 	}
+
+	// Verify wire JSON uses lowercase field names expected by the frontend category helpers.
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("failed to parse raw json: %v", err)
+	}
+	dataMap := raw["data"].(map[string]any)
+	items := dataMap["categories"].([]any)
+	first := items[0].(map[string]any)
+	if first["id"] != cat1.ID.String() {
+		t.Errorf("expected lowercase 'id' %q, got %v", cat1.ID.String(), first["id"])
+	}
+	if first["name"] != "Active Category" {
+		t.Errorf("expected lowercase 'name' 'Active Category', got %v", first["name"])
+	}
+	if first["status"] != domain.CategoryStatusActive {
+		t.Errorf("expected lowercase 'status' %q, got %v", domain.CategoryStatusActive, first["status"])
+	}
 }
 
 func TestCategoryHandler_AdminListCategories(t *testing.T) {
