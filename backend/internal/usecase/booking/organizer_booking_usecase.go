@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
+	"github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/google/uuid"
 )
 
@@ -65,30 +66,13 @@ func NewOrganizerBookingUsecase(
 	}, nil
 }
 
-type requestIDContextKey struct{}
-
 // WithRequestID attaches a request ID to a context for structured usecase logging.
 func WithRequestID(ctx context.Context, requestID string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if requestID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, requestIDContextKey{}, requestID)
+	return logger.WithRequestID(ctx, requestID)
 }
 
 func extractRequestID(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	if reqID, ok := ctx.Value(requestIDContextKey{}).(string); ok && reqID != "" {
-		return reqID
-	}
-	if reqID, ok := ctx.Value("request_id").(string); ok && reqID != "" {
-		return reqID
-	}
-	return ""
+	return logger.RequestIDFromContext(ctx)
 }
 
 // resolveAndValidateOrganizer retrieves the organizer profile associated with the authenticated user ID
@@ -433,4 +417,57 @@ func (u *OrganizerBookingUsecase) GetAttendeeStats(
 	)
 
 	return u.ticketRepo.GetOrganizerAttendeeStats(ctx, filter)
+}
+
+// StreamAttendees validates organizer ownership and streams all matching attendee passes for export.
+func (u *OrganizerBookingUsecase) StreamAttendees(
+	ctx context.Context,
+	userID uuid.UUID,
+	filter domain.OrganizerAttendeeFilter,
+	fn func(domain.OrganizerAttendeeListItem) error,
+) error {
+	organizer, err := u.resolveAndValidateOrganizer(ctx, userID)
+	if err != nil {
+		return err
+	}
+
+	if err := u.validateAndNormalizeAttendeeFilter(ctx, organizer.ID, &filter); err != nil {
+		return err
+	}
+
+	// Pagination must not truncate exported guest lists.
+	filter.Page = 0
+	filter.Limit = 0
+
+	var rowCount int
+	err = u.ticketRepo.StreamOrganizerAttendees(ctx, filter, func(item domain.OrganizerAttendeeListItem) error {
+		rowCount++
+		if fn != nil {
+			return fn(item)
+		}
+		return nil
+	})
+	if err != nil {
+		u.logger.ErrorContext(ctx, "organizer_attendees_export_failed",
+			slog.String("request_id", extractRequestID(ctx)),
+			slog.String("organizer_id", organizer.ID.String()),
+			slog.Bool("has_event_id", filter.EventID != nil),
+			slog.String("check_in_status", filter.CheckInStatus),
+			slog.Bool("has_search", filter.Search != ""),
+			slog.Int("exported_rows", rowCount),
+			slog.Any("error", err),
+		)
+		return err
+	}
+
+	u.logger.InfoContext(ctx, "organizer_attendees_exported",
+		slog.String("request_id", extractRequestID(ctx)),
+		slog.String("organizer_id", organizer.ID.String()),
+		slog.Bool("has_event_id", filter.EventID != nil),
+		slog.String("check_in_status", filter.CheckInStatus),
+		slog.Bool("has_search", filter.Search != ""),
+		slog.Int("exported_rows", rowCount),
+	)
+
+	return nil
 }

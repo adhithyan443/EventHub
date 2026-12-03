@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type AdminEventUsecase struct {
 	storageService      *storage.S3Service
 	logger              *slog.Logger
 	cancellationUsecase *EventCancellationUsecase
+	appLocation         *time.Location
+	nowFunc             func() time.Time
 }
 
 func NewAdminEventUsecase(
@@ -36,6 +39,7 @@ func NewAdminEventUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 
 	return &AdminEventUsecase{
 		txManager:           txManager,
@@ -43,7 +47,40 @@ func NewAdminEventUsecase(
 		storageService:      storageService,
 		logger:              logger,
 		cancellationUsecase: NewEventCancellationUsecase(txManager, nil, logger),
+		appLocation:         defaultLoc,
 	}
+}
+
+func (u *AdminEventUsecase) SetAppLocation(loc *time.Location) {
+	if loc == nil {
+		return
+	}
+	u.appLocation = loc
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetAppLocation(loc)
+	}
+}
+
+func (u *AdminEventUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetNowFunc(fn)
+	}
+}
+
+func (u *AdminEventUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *AdminEventUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
 }
 
 func (u *AdminEventUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -64,36 +101,38 @@ func (u *AdminEventUsecase) SetNotifier(notifier domain.EventCancellationNotifie
 	}
 }
 
+func (u *AdminEventUsecase) getCancellationUsecase() *EventCancellationUsecase {
+	if u.cancellationUsecase == nil {
+		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
+		u.cancellationUsecase.SetAppLocation(u.appLoc())
+		if u.nowFunc != nil {
+			u.cancellationUsecase.SetNowFunc(u.nowFunc)
+		}
+	}
+	return u.cancellationUsecase
+}
+
 func (u *AdminEventUsecase) CancelEvent(
 	ctx context.Context,
 	adminID uuid.UUID,
 	eventID uuid.UUID,
 	reason string,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.CancelEventByAdmin(ctx, adminID, eventID, reason)
+	return u.getCancellationUsecase().CancelEventByAdmin(ctx, adminID, eventID, reason)
 }
 
 func (u *AdminEventUsecase) GetCancellationStatus(
 	ctx context.Context,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetEventCancellationStatus(ctx, eventID)
+	return u.getCancellationUsecase().GetEventCancellationStatus(ctx, eventID)
 }
 
 func (u *AdminEventUsecase) GetCancellationPreview(
 	ctx context.Context,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationPreview, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.txManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetCancellationPreview(ctx, eventID)
+	return u.getCancellationUsecase().GetCancellationPreview(ctx, eventID)
 }
 
 func (u *AdminEventUsecase) ListEvents(
@@ -119,6 +158,14 @@ func (u *AdminEventUsecase) ListEvents(
 	statusCounts, err := u.eventRepo.GetAdminStatusCounts()
 	if err != nil {
 		u.logger.WarnContext(ctx, "admin_event_status_counts_failed", "error", err)
+	}
+
+	for _, ev := range events {
+		if strings.EqualFold(ev.Status, domain.EventStatusPublished) && ev.LifecycleStatus == "" {
+			u.logger.WarnContext(ctx, "admin_event_invalid_schedule_lifecycle",
+				"event_id", ev.ID,
+			)
+		}
 	}
 
 	// Presign banner URLs if storage service is available
@@ -264,14 +311,27 @@ func (u *AdminEventUsecase) GetEventDetails(
 		return nil, err
 	}
 
-	// 12. Presign banner URL
-	if details.Event != nil && strings.TrimSpace(details.Event.BannerURL) != "" && u.storageService != nil {
-		if presigned, presignErr := u.storageService.GetPresignedURL(ctx, details.Event.BannerURL); presignErr == nil {
-			details.BannerImageURL = presigned
+		// 12. Presign banner URL
+		if details.Event != nil && strings.TrimSpace(details.Event.BannerURL) != "" && u.storageService != nil {
+			if presigned, presignErr := u.storageService.GetPresignedURL(ctx, details.Event.BannerURL); presignErr == nil {
+				details.BannerImageURL = presigned
+			}
 		}
-	}
 
-	return &details, nil
+		if details.Event != nil {
+			lifecycleStatus, lcErr := domain.ResolveEventLifecycle(details.Event.Status, details.Schedule, u.now(), u.appLoc())
+			if lcErr != nil {
+				u.logger.WarnContext(ctx, "admin_event_details_lifecycle_resolution_failed",
+					"event_id", eventID,
+					"status", details.Event.Status,
+					"error", lcErr,
+				)
+			} else {
+				details.LifecycleStatus = lifecycleStatus
+			}
+		}
+
+		return &details, nil
 }
 
 func (u *AdminEventUsecase) UpdateEvent(
@@ -311,12 +371,37 @@ func (u *AdminEventUsecase) UpdateEvent(
 				input.SeatLayoutType != "" || input.BookingLimitPerUser != nil ||
 				input.SalesStartDate != nil || input.SalesEndDate != nil ||
 				input.CancellationAllowed != nil || input.CancellationDeadlineHours != nil ||
-				input.RefundPolicy != "" || input.RefundPercentage != nil {
+				strings.TrimSpace(input.RefundPolicy) != "" || input.RefundPercentage != nil {
 				u.logger.WarnContext(ctx, "admin_event_update_published_structural_rejected",
 					"admin_id", adminID,
 					"event_id", input.EventID,
 				)
 				return ErrPublishedEventStructuralEdit
+			}
+
+			// Validate descriptive inputs before mutating
+			if input.AgeRestriction != nil && *input.AgeRestriction < 0 {
+				return ErrInvalidEventInput
+			}
+			if input.Rules != nil {
+				if valErr := validateEventRules(*input.Rules); valErr != nil {
+					u.logger.WarnContext(ctx, "admin_event_update_rules_invalid",
+						"admin_id", adminID,
+						"event_id", input.EventID,
+						"error", valErr,
+					)
+					return valErr
+				}
+			}
+			if input.AttendeeInformation != nil {
+				if valErr := validateAttendeeInformation(*input.AttendeeInformation); valErr != nil {
+					u.logger.WarnContext(ctx, "admin_event_update_attendee_info_invalid",
+						"admin_id", adminID,
+						"event_id", input.EventID,
+						"error", valErr,
+					)
+					return valErr
+				}
 			}
 
 			// Update allowed descriptive metadata
@@ -333,9 +418,6 @@ func (u *AdminEventUsecase) UpdateEvent(
 				foundEvent.Language = strings.TrimSpace(input.Language)
 			}
 			if input.AgeRestriction != nil {
-				if *input.AgeRestriction < 0 {
-					return ErrInvalidEventInput
-				}
 				foundEvent.AgeRestriction = *input.AgeRestriction
 			}
 			if input.Highlights != nil {
@@ -403,7 +485,43 @@ func (u *AdminEventUsecase) UpdateEvent(
 			return nil
 		}
 
-		// Draft events: full editing allowed
+		// Draft events: validate all inputs before any repository writes
+		if input.AgeRestriction != nil && *input.AgeRestriction < 0 {
+			return ErrInvalidEventInput
+		}
+		if input.Rules != nil {
+			if valErr := validateEventRules(*input.Rules); valErr != nil {
+				u.logger.WarnContext(ctx, "admin_event_update_rules_invalid",
+					"admin_id", adminID,
+					"event_id", input.EventID,
+					"error", valErr,
+				)
+				return valErr
+			}
+		}
+		if input.AttendeeInformation != nil {
+			if valErr := validateAttendeeInformation(*input.AttendeeInformation); valErr != nil {
+				u.logger.WarnContext(ctx, "admin_event_update_attendee_info_invalid",
+					"admin_id", adminID,
+					"event_id", input.EventID,
+					"error", valErr,
+				)
+				return valErr
+			}
+		}
+
+		if input.CategoryID != nil && *input.CategoryID != uuid.Nil {
+			cat, catErr := tx.CategoryRepository().FindByID(*input.CategoryID)
+			if catErr != nil || cat == nil {
+				return domain.ErrCategoryNotFound
+			}
+		}
+
+		preparedCancellation, err := u.resolveAdminCancellationUpdate(ctx, tx, adminID, foundEvent.ID, input)
+		if err != nil {
+			return err
+		}
+
 		if strings.TrimSpace(input.Title) != "" {
 			foundEvent.Title = strings.TrimSpace(input.Title)
 		}
@@ -417,9 +535,6 @@ func (u *AdminEventUsecase) UpdateEvent(
 			foundEvent.Language = strings.TrimSpace(input.Language)
 		}
 		if input.AgeRestriction != nil {
-			if *input.AgeRestriction < 0 {
-				return ErrInvalidEventInput
-			}
 			foundEvent.AgeRestriction = *input.AgeRestriction
 		}
 		if input.Highlights != nil {
@@ -433,10 +548,6 @@ func (u *AdminEventUsecase) UpdateEvent(
 		}
 
 		if input.CategoryID != nil && *input.CategoryID != uuid.Nil {
-			cat, catErr := tx.CategoryRepository().FindByID(*input.CategoryID)
-			if catErr != nil || cat == nil {
-				return domain.ErrCategoryNotFound
-			}
 			foundEvent.CategoryID = *input.CategoryID
 		}
 
@@ -518,24 +629,26 @@ func (u *AdminEventUsecase) UpdateEvent(
 			}
 		}
 
-		// Update or create cancellation
-		if input.CancellationAllowed != nil || input.CancellationDeadlineHours != nil || input.RefundPolicy != "" || input.RefundPercentage != nil {
-			cancellation, cErr := tx.EventCancellationRepository().FindByEventID(foundEvent.ID)
-			if cErr == nil && cancellation != nil {
-				if input.CancellationAllowed != nil {
-					cancellation.CancellationAllowed = *input.CancellationAllowed
+		// Persist validated cancellation settings only when cancellation fields were supplied
+		if preparedCancellation != nil {
+			if preparedCancellation.isNew {
+				if err := tx.EventCancellationRepository().Create(preparedCancellation.record); err != nil {
+					u.logger.ErrorContext(ctx, "admin_event_update_cancellation_create_failed",
+						"admin_id", adminID,
+						"event_id", foundEvent.ID,
+						"error", err,
+					)
+					return err
 				}
-				if input.CancellationDeadlineHours != nil {
-					cancellation.CancellationDeadlineHours = *input.CancellationDeadlineHours
+			} else {
+				if err := tx.EventCancellationRepository().Update(preparedCancellation.record); err != nil {
+					u.logger.ErrorContext(ctx, "admin_event_update_cancellation_persist_failed",
+						"admin_id", adminID,
+						"event_id", foundEvent.ID,
+						"error", err,
+					)
+					return err
 				}
-				if input.RefundPolicy != "" {
-					cancellation.RefundPolicy = input.RefundPolicy
-				}
-				if input.RefundPercentage != nil {
-					cancellation.RefundPercentage = *input.RefundPercentage
-				}
-				cancellation.UpdatedAt = time.Now()
-				_ = tx.EventCancellationRepository().Update(cancellation)
 			}
 		}
 
@@ -594,6 +707,126 @@ func (u *AdminEventUsecase) UpdateEvent(
 	}
 
 	return u.GetEventDetails(ctx, input.EventID)
+}
+
+type preparedAdminCancellation struct {
+	record *domain.EventCancellation
+	isNew  bool
+}
+
+func (u *AdminEventUsecase) resolveAdminCancellationUpdate(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	adminID uuid.UUID,
+	eventID uuid.UUID,
+	input domain.AdminUpdateEventInput,
+) (*preparedAdminCancellation, error) {
+	trimmedPolicy := strings.TrimSpace(input.RefundPolicy)
+	hasCancellationUpdate := input.CancellationAllowed != nil ||
+		input.CancellationDeadlineHours != nil ||
+		trimmedPolicy != "" ||
+		input.RefundPercentage != nil
+	if !hasCancellationUpdate {
+		return nil, nil
+	}
+
+	existing, err := tx.EventCancellationRepository().FindByEventID(eventID)
+	if err != nil && !errors.Is(err, domain.ErrEventNotFound) {
+		u.logger.ErrorContext(ctx, "admin_event_update_cancellation_lookup_failed",
+			"admin_id", adminID,
+			"event_id", eventID,
+			"error", err,
+		)
+		return nil, err
+	}
+
+	var effAllowed bool
+	if input.CancellationAllowed != nil {
+		effAllowed = *input.CancellationAllowed
+	} else if existing != nil {
+		effAllowed = existing.CancellationAllowed
+	}
+
+	var effDeadlineHours int
+	var effPolicy string
+	var effPercentage int
+
+	if !effAllowed && input.CancellationAllowed != nil && !*input.CancellationAllowed {
+		if input.CancellationDeadlineHours != nil {
+			effDeadlineHours = *input.CancellationDeadlineHours
+		}
+		effPolicy = trimmedPolicy
+		if input.RefundPercentage != nil {
+			effPercentage = *input.RefundPercentage
+		}
+	} else {
+		if existing != nil {
+			effDeadlineHours = existing.CancellationDeadlineHours
+			effPolicy = existing.RefundPolicy
+			effPercentage = existing.RefundPercentage
+		}
+		if input.CancellationDeadlineHours != nil {
+			effDeadlineHours = *input.CancellationDeadlineHours
+		}
+		if trimmedPolicy != "" {
+			effPolicy = trimmedPolicy
+		}
+		if input.RefundPercentage != nil {
+			effPercentage = *input.RefundPercentage
+		}
+	}
+
+	normalizedPolicy, valErr := validateCancellationSettings(
+		effAllowed,
+		effDeadlineHours,
+		effPolicy,
+		effPercentage,
+	)
+	if valErr != nil {
+		u.logger.WarnContext(ctx, "admin_event_update_cancellation_invalid",
+			"admin_id", adminID,
+			"event_id", eventID,
+			"cancellation_allowed", effAllowed,
+			"cancellation_deadline_hours", effDeadlineHours,
+			"refund_policy", effPolicy,
+			"refund_percentage", effPercentage,
+			"error", valErr,
+		)
+		return nil, valErr
+	}
+
+	now := time.Now()
+	if existing == nil {
+		return &preparedAdminCancellation{
+			isNew: true,
+			record: &domain.EventCancellation{
+				ID:                        uuid.New(),
+				EventID:                   eventID,
+				CancellationAllowed:       effAllowed,
+				CancellationDeadlineHours: effDeadlineHours,
+				RefundPolicy:              normalizedPolicy,
+				RefundPercentage:          effPercentage,
+				CreatedAt:                 now,
+				UpdatedAt:                 now,
+			},
+		}, nil
+	}
+
+	return &preparedAdminCancellation{
+		isNew: false,
+		record: &domain.EventCancellation{
+			ID:                        existing.ID,
+			EventID:                   existing.EventID,
+			CancellationAllowed:       effAllowed,
+			CancellationDeadlineHours: effDeadlineHours,
+			RefundPolicy:              normalizedPolicy,
+			RefundPercentage:          effPercentage,
+			CancelledAt:               existing.CancelledAt,
+			CancellationReason:        existing.CancellationReason,
+			CreatedAt:                 existing.CreatedAt,
+			UpdatedAt:                 now,
+		},
+	}, nil
 }
 
 func (u *AdminEventUsecase) PublishEvent(
@@ -679,6 +912,24 @@ func (u *AdminEventUsecase) PublishEvent(
 			if schedule.StartTime.IsZero() || schedule.EndTime.IsZero() || !schedule.EndTime.After(schedule.StartTime) {
 				return ErrEventNotPublishable
 			}
+		}
+
+		concluded, lcErr := domain.IsEventConcluded(schedule, u.now(), u.appLoc())
+		if lcErr != nil {
+			u.logger.WarnContext(ctx, "admin_event_publish_schedule_invalid",
+				"admin_id", adminID,
+				"event_id", eventID,
+				"error", lcErr,
+			)
+			return fmt.Errorf("%w: %v", ErrEventNotPublishable, lcErr)
+		}
+		if concluded {
+			u.logger.WarnContext(ctx, "admin_event_publish_past_schedule_rejected",
+				"admin_id", adminID,
+				"event_id", eventID,
+				"event_date", schedule.EventDate.Format("2006-01-02"),
+			)
+			return fmt.Errorf("%w: event schedule has already concluded", ErrEventNotPublishable)
 		}
 
 		// 7. Settings are mandatory

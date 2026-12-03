@@ -28,16 +28,16 @@ const (
 )
 
 type Refund struct {
-	ID              uuid.UUID
-	BookingID       uuid.UUID
-	PaymentID       uuid.UUID
-	GatewayRefundID *string
-	Amount          decimal.Decimal
-	Status          string
-	Reason          string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	ProcessedAt     *time.Time
+	ID              uuid.UUID       `json:"id"`
+	BookingID       uuid.UUID       `json:"booking_id"`
+	PaymentID       uuid.UUID       `json:"payment_id"`
+	GatewayRefundID *string         `json:"gateway_refund_id,omitempty"`
+	Amount          decimal.Decimal `json:"amount"`
+	Status          string          `json:"status"`
+	Reason          string          `json:"reason"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+	ProcessedAt     *time.Time      `json:"processed_at,omitempty"`
 }
 
 type RefundResult struct {

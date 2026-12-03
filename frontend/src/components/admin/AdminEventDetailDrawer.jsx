@@ -1,8 +1,15 @@
 import { useState, useEffect } from "react";
 import { getAdminEventById } from "../../api/adminEventApi";
+import {
+  getEffectiveEventStatus,
+  canCancelEvent,
+} from "../../utils/eventLifecycle";
 import notify from "../../utils/toast";
 
 const statusBadgeStyles = {
+  UPCOMING: "bg-[#eef2ff] text-[#3730a3] border border-[#c7d2fe]",
+  ONGOING: "bg-[#dcfce7] text-[#15803d] border border-[#bbf7d0]",
+  COMPLETED: "bg-[#e0f2fe] text-[#0369a1] border border-[#bae6fd]",
   PUBLISHED: "bg-[#dcfce7] text-[#15803d] border border-[#bbf7d0]",
   DRAFT: "bg-[#fef9c3] text-[#854d0e] border border-[#fef08a]",
   CANCELLED: "bg-[#fee2e2] text-[#b91c1c] border border-[#fecaca]",
@@ -74,8 +81,9 @@ export default function AdminEventDetailDrawer({
   const activeReservations = details?.active_reservations || 0;
 
   const status = currentEvent.status?.toUpperCase() || "DRAFT";
+  const effectiveStatus = getEffectiveEventStatus(currentEvent, details);
   const statusBadgeClass =
-    statusBadgeStyles[status] || "bg-[#f1f3ff] text-[#141b2b]";
+    statusBadgeStyles[effectiveStatus] || "bg-[#f1f3ff] text-[#141b2b]";
 
   const bannerSrc =
     details?.banner_image_url ||
@@ -153,7 +161,7 @@ export default function AdminEventDetailDrawer({
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${statusBadgeClass}`}
                 >
-                  {status}
+                  {effectiveStatus}
                 </span>
               </div>
               <p className="text-xs text-[#3d4947] truncate">
@@ -295,19 +303,38 @@ export default function AdminEventDetailDrawer({
                     </div>
 
                     <div className="pt-2 border-t border-[#f1f3ff] text-xs">
-                      <span className="text-[#3d4947] block">Location:</span>
+                      <span className="text-[#3d4947] block">Location ({currentEvent.event_type || "PHYSICAL"}):</span>
                       {currentEvent.event_type === "ONLINE" ? (
                         <span className="font-semibold text-[#00685f] break-all">
                           {currentEvent.online_url || "Online Stream"}
                         </span>
                       ) : (
-                        <div className="font-medium text-[#141b2b]">
-                          <div className="font-semibold text-sm">
-                            {venue?.name || currentEvent.venue_name || "Physical Venue"}
+                        <div className="font-medium text-[#141b2b] space-y-1">
+                          <div>
+                            <div className="font-semibold text-sm">
+                              {venue?.name || currentEvent.venue_name || "Physical Venue"}
+                            </div>
+                            <div className="text-[#3d4947]">
+                              {venue?.address || ""}{venue?.city ? `, ${venue.city}` : ""}{venue?.state ? `, ${venue.state}` : ""}
+                            </div>
                           </div>
-                          <div className="text-[#3d4947]">
-                            {venue?.address || ""}{venue?.city ? `, ${venue.city}` : ""}{venue?.state ? `, ${venue.state}` : ""}
-                          </div>
+                          {currentEvent.event_type === "HYBRID" && (
+                            <div className="pt-1 text-[#00685f] break-all">
+                              <span className="font-semibold">Online Stream: </span>
+                              {currentEvent.online_url ? (
+                                <a
+                                  href={currentEvent.online_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="underline hover:text-[#004f48]"
+                                >
+                                  {currentEvent.online_url}
+                                </a>
+                              ) : (
+                                "Stream URL not configured"
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -657,7 +684,7 @@ export default function AdminEventDetailDrawer({
           </button>
 
           <div className="flex items-center gap-2">
-            {status === "PUBLISHED" && typeof onCancelClick === "function" && (
+            {canCancelEvent(currentEvent, details) && typeof onCancelClick === "function" && (
               <button
                 type="button"
                 onClick={() => onCancelClick(currentEvent)}

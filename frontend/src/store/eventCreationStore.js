@@ -4,7 +4,12 @@ import {
   TICKET_MODES,
   LOCATION_TYPES,
   isOnlineEvent,
-} from "../constants/eventConstants";
+} from "../constants/eventConstants.js";
+import {
+  isValidPartialRefundPercentage,
+  normalizeHydratedCancellationPolicy,
+  synchronizeCancellationPolicy,
+} from "../utils/eventValidation.js";
 
 const initialVenue = {
   google_place_id: "",
@@ -49,7 +54,7 @@ const initialEventDetails = {
     allowCancellation: true,
     cancellationDeadline: "48 hours before event",
     refundPolicy: "PARTIAL",
-    refundPercentage: 80,
+    refundPercentage: "",
     organizerPolicyAccepted: false,
   },
   attendeeInformation: "",
@@ -79,15 +84,6 @@ const initialSeatingConfig = {
   columnLabelType: "ALPHA",
   selectedSeatIds: [],
   totalCapacity: 0,
-};
-
-const mapHoursToCancellationDeadline = (hours) => {
-  if (hours === 24) return "24 hours before event";
-  if (hours === 48) return "48 hours before event";
-  if (hours === 168) return "7 days before event";
-  if (hours === 336) return "14 days before event";
-  if (hours > 0) return `${hours} hours before event`;
-  return "48 hours before event";
 };
 
 const pruneSelectedSeatIds = (
@@ -230,6 +226,7 @@ const useEventCreationStore = create((set, get) => ({
   // Edit Mode
   isEditMode: false,
   editingEventId: null,
+  lastValidPartialRefundPercentage: null,
 
   // Location & Event Type
   locationType: LOCATION_TYPES.PHYSICAL,
@@ -382,15 +379,42 @@ const useEventCreationStore = create((set, get) => ({
     })),
 
   updateCancellationPolicy: (policyUpdates) =>
-    set((state) => ({
-      eventDetails: {
-        ...state.eventDetails,
-        cancellationPolicy: {
-          ...state.eventDetails.cancellationPolicy,
-          ...policyUpdates,
+    set((state) => {
+      const currentPolicy = state.eventDetails.cancellationPolicy;
+      const rememberedPartial =
+        currentPolicy?.refundPolicy === "PARTIAL" &&
+        isValidPartialRefundPercentage(currentPolicy?.refundPercentage)
+          ? Number(currentPolicy.refundPercentage)
+          : state.lastValidPartialRefundPercentage;
+
+      const nextPolicy = synchronizeCancellationPolicy(
+        currentPolicy,
+        policyUpdates,
+        rememberedPartial
+      );
+
+      const hasExplicitPctUpdate = Object.prototype.hasOwnProperty.call(
+        policyUpdates || {},
+        "refundPercentage"
+      );
+
+      const finalLastPartial =
+        nextPolicy.allowCancellation && nextPolicy.refundPolicy === "PARTIAL"
+          ? isValidPartialRefundPercentage(nextPolicy.refundPercentage)
+            ? Number(nextPolicy.refundPercentage)
+            : hasExplicitPctUpdate
+            ? null
+            : rememberedPartial
+          : rememberedPartial;
+
+      return {
+        lastValidPartialRefundPercentage: finalLastPartial,
+        eventDetails: {
+          ...state.eventDetails,
+          cancellationPolicy: nextPolicy,
         },
-      },
-    })),
+      };
+    }),
 
   updateVisibility: (visibility) =>
     set((state) => ({
@@ -1635,9 +1659,18 @@ const useEventCreationStore = create((set, get) => ({
       };
     }
 
+    const normalizedCancellationPolicy = normalizeHydratedCancellationPolicy(cancellation);
+    const hydratedLastValidPartial =
+      normalizedCancellationPolicy.allowCancellation &&
+      normalizedCancellationPolicy.refundPolicy === "PARTIAL" &&
+      isValidPartialRefundPercentage(normalizedCancellationPolicy.refundPercentage)
+        ? Number(normalizedCancellationPolicy.refundPercentage)
+        : null;
+
     set({
       isEditMode: true,
       editingEventId: event.ID || null,
+      lastValidPartialRefundPercentage: hydratedLastValidPartial,
 
       locationType: event.EventType || LOCATION_TYPES.PHYSICAL,
       eventType: event.EventType || LOCATION_TYPES.PHYSICAL,
@@ -1681,23 +1714,16 @@ const useEventCreationStore = create((set, get) => ({
       },
 
       eventDetails: {
-        highlights: event.Highlights || "",
-        rules: event.Rules || "",
+        highlights: event.Highlights ?? event.highlights ?? "",
+        rules: event.Rules ?? event.rules ?? "",
         contactInformation: {
           name: contact.Name || "",
           phone: contact.Phone || "",
           email: contact.Email || "",
         },
-        cancellationPolicy: {
-          allowCancellation: Boolean(cancellation.CancellationAllowed),
-          cancellationDeadline: mapHoursToCancellationDeadline(
-            cancellation.CancellationDeadlineHours
-          ),
-          refundPolicy: cancellation.RefundPolicy || "PARTIAL",
-          refundPercentage: cancellation.RefundPercentage ?? 80,
-          organizerPolicyAccepted: true,
-        },
-        attendeeInformation: event.AttendeeInformation || "",
+        cancellationPolicy: normalizedCancellationPolicy,
+        attendeeInformation:
+          event.AttendeeInformation ?? event.attendee_information ?? "",
         visibility: event.Visibility || "PUBLIC",
       },
 
@@ -1734,6 +1760,7 @@ const useEventCreationStore = create((set, get) => ({
     set({
       isEditMode: false,
       editingEventId: null,
+      lastValidPartialRefundPercentage: null,
       locationType: LOCATION_TYPES.PHYSICAL,
       eventType: LOCATION_TYPES.PHYSICAL,
       onlineUrl: "",

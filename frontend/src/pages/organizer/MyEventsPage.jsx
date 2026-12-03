@@ -22,21 +22,29 @@ import {
 } from "../../components/organizer/events/OrganizerEventsIcons";
 
 import { getOrganizerEvents, deleteOrganizerEvent } from "../../api/organizerApi";
+import {
+  getEffectiveEventStatus,
+  canScanEventTickets,
+  canCancelEvent,
+} from "../../utils/eventLifecycle";
 import notify from "../../utils/toast";
 
 const ITEMS_PER_PAGE = 10;
 
 const STATUS_TABS = [
   { label: "All", value: "ALL" },
-  { label: "Published", value: "PUBLISHED" },
-  { label: "Draft", value: "DRAFT" },
+  { label: "Upcoming", value: "UPCOMING" },
+  { label: "Ongoing", value: "ONGOING" },
   { label: "Completed", value: "COMPLETED" },
+  { label: "Draft", value: "DRAFT" },
   { label: "Cancelled", value: "CANCELLED" },
 ];
 
 const STATUS_FILTERS = [
   { label: "All Statuses", value: "ALL" },
-  { label: "Published", value: "PUBLISHED" },
+  { label: "Upcoming", value: "UPCOMING" },
+  { label: "Ongoing", value: "ONGOING" },
+  { label: "Published (All)", value: "PUBLISHED" },
   { label: "Draft", value: "DRAFT" },
   { label: "Completed", value: "COMPLETED" },
   { label: "Cancelled", value: "CANCELLED" },
@@ -896,9 +904,7 @@ export default function MyEventsPage() {
                       {/* Status */}
                       <td className="px-4 py-3.5">
                         <StatusBadge
-                          status={
-                            event?.Status
-                          }
+                          status={getEffectiveEventStatus(event)}
                         />
                       </td>
 
@@ -952,7 +958,7 @@ export default function MyEventsPage() {
                                 </span>
                               </button>
 
-                              {String(event?.Status || "").toUpperCase() === "PUBLISHED" && (
+                              {canScanEventTickets(event) && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1042,7 +1048,7 @@ export default function MyEventsPage() {
                                 </button>
                               )}
 
-                              {String(event?.Status || "").toUpperCase() === "PUBLISHED" && (
+                              {canCancelEvent(event) && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1193,6 +1199,7 @@ export default function MyEventsPage() {
         onClose={() => setCancelModalEvent(null)}
         eventId={cancelModalEvent?.id || cancelModalEvent?.ID}
         eventTitle={cancelModalEvent?.title || cancelModalEvent?.Title}
+        eventStatus={getEffectiveEventStatus(cancelModalEvent)}
         onSuccess={handleCancellationSuccess}
       />
     </div>

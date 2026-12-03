@@ -3,11 +3,16 @@ package config
 import (
 	"fmt"
 	"os"
+	"time"
+
+	"github.com/adhithyan443/EventHub/backend/internal/domain"
 )
 
 type Config struct {
 	ServerPort  string
 	AppEnv      string
+	AppTimezone string
+	AppLocation *time.Location
 	DatabaseURL string
 	JWTSecret   string
 	FrontendURL string
@@ -130,9 +135,17 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	appTimezone := getEnv("APP_TIMEZONE", domain.DefaultAppTimezone)
+	appLocation, err := domain.LoadEventLocation(appTimezone)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		ServerPort:  getEnv("SERVER_PORT", "8080"),
 		AppEnv:      getEnv("APP_ENV", "development"),
+		AppTimezone: appTimezone,
+		AppLocation: appLocation,
 		DatabaseURL: databaseURL,
 		JWTSecret:   jwtSecret,
 		FrontendURL: getEnv("FRONTEND_URL", "http://localhost:5173"),

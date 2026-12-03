@@ -410,6 +410,12 @@ func mapAdminEventError(ctx *gin.Context, err error) {
 		ctx.Error(appErrors.NewValidationError(err.Error()))
 		return
 	}
+	if errors.Is(err, events.ErrInvalidCancellation) ||
+		errors.Is(err, events.ErrInvalidEventInput) ||
+		errors.Is(err, events.ErrInvalidEventSettings) {
+		ctx.Error(appErrors.NewValidationError(err.Error()))
+		return
+	}
 	if errors.Is(err, events.ErrCancelledEventNotEditable) {
 		ctx.Error(appErrors.NewValidationError(err.Error()))
 		return

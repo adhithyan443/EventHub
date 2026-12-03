@@ -13,16 +13,48 @@ import (
 type CheckoutUsecase struct {
 	transactionManager domain.TransactionManager
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewCheckoutUsecase(
 	transactionManager domain.TransactionManager,
 	logger *slog.Logger,
 ) *CheckoutUsecase {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &CheckoutUsecase{
 		transactionManager: transactionManager,
 		logger:             logger,
+		appLocation:        defaultLoc,
 	}
+}
+
+func (u *CheckoutUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *CheckoutUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *CheckoutUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *CheckoutUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().In(u.appLoc())
+	}
+	return time.Now().In(u.appLoc())
 }
 
 type CreateCheckoutRequest struct {
@@ -46,7 +78,7 @@ func (u *CheckoutUsecase) CreateCheckout(
 
 	err := u.transactionManager.WithinTransaction(
 		func(tx domain.TransactionRepositories) error {
-			now := time.Now()
+			now := u.now()
 
 			// Lock the reservation while validating and creating checkout.
 			reservation, err := tx.SeatReservationRepository().
@@ -64,16 +96,16 @@ func (u *CheckoutUsecase) CreateCheckout(
 				return domain.ErrInvalidReservationRequest
 			}
 
-			// Validate that the event is public and not cancelled.
-			if tx.EventRepository() != nil {
-				event, evErr := tx.EventRepository().FindByID(reservation.EventID)
-				if evErr == nil {
-					if event.Status != domain.EventStatusPublished {
-						return domain.ErrEventNotPublic
-					}
-				} else if !errors.Is(evErr, domain.ErrEventNotFound) {
-					return evErr
-				}
+			// Enforce publication status, active schedule lifecycle, and sales window before checkout.
+			if err := domain.ValidateEventPurchaseByRepositories(
+				tx.EventRepository(),
+				tx.EventScheduleRepository(),
+				tx.EventSettingRepository(),
+				reservation.EventID,
+				now,
+				u.appLoc(),
+			); err != nil {
+				return err
 			}
 
 			// Return the existing checkout if one already exists.
@@ -145,11 +177,21 @@ func (u *CheckoutUsecase) CreateCheckout(
 	)
 
 	if err != nil {
-		u.logger.ErrorContext(ctx, "checkout creation failed",
-			slog.String("reservation_id", req.ReservationID.String()),
-			slog.String("user_id", req.UserID.String()),
-			slog.String("error", err.Error()),
-		)
+		if errors.Is(err, domain.ErrInvalidReservationRequest) ||
+			errors.Is(err, domain.ErrEventNotPublic) ||
+			errors.Is(err, domain.ErrSeatReservationNotFound) {
+			u.logger.WarnContext(ctx, "checkout creation rejected",
+				slog.String("reservation_id", req.ReservationID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		} else {
+			u.logger.ErrorContext(ctx, "checkout creation failed",
+				slog.String("reservation_id", req.ReservationID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
 		return nil, err
 	}
 

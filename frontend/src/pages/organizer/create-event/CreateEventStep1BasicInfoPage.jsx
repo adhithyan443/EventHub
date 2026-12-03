@@ -6,6 +6,11 @@ import EventCreationFooter from "../../../components/organizer/EventCreationFoot
 import GooglePlacesVenueSelector from "../../../components/organizer/GooglePlacesVenueSelector";
 import useEventCreationStore from "../../../store/eventCreationStore";
 import { getCategories } from "../../../api/organizerApi";
+import {
+  findCategoryById,
+  normalizeActiveCategories,
+  resolveCategorySelection,
+} from "../../../utils/categoryHelpers";
 
 
 import {
@@ -47,48 +52,61 @@ export default function CreateEventStep1BasicInfoPage() {
   const [categories, setCategories] = useState([]);
   const [categoryLoading, setCategoryLoading] = useState(true);
   const [categoryError, setCategoryError] = useState("");
+  const [categoryRetryCount, setCategoryRetryCount] = useState(0);
 
   const bannerPreview = basicInformation.bannerPreviewUrl || "";
   const [bannerError, setBannerError] = useState("");
 
 
   useEffect(() => {
+    let isMounted = true;
+
     const loadCategories = async () => {
       try {
         setCategoryLoading(true);
         setCategoryError("");
 
         const response = await getCategories();
-        const fetchedCategories = response.data?.categories ?? [];
+        if (!isMounted) return;
 
+        const fetchedCategories = normalizeActiveCategories(response);
         setCategories(fetchedCategories);
-
-        // Preserve the existing category name from the UI
-        // and resolve its corresponding backend category UUID.
-        if (!basicInformation.categoryId && basicInformation.category) {
-          const matchingCategory = fetchedCategories.find(
-            (category) =>
-              category.Name?.toLowerCase() ===
-              basicInformation.category.toLowerCase()
-          );
-
-          if (matchingCategory) {
-            updateBasicInformation({
-              categoryId: matchingCategory.ID,
-              category: matchingCategory.Name,
-            });
-          }
-        }
       } catch (error) {
+        if (!isMounted) return;
         console.error("Failed to load categories:", error);
+        setCategories([]);
         setCategoryError("Unable to load event categories.");
       } finally {
-        setCategoryLoading(false);
+        if (isMounted) {
+          setCategoryLoading(false);
+        }
       }
     };
 
     loadCategories();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [categoryRetryCount]);
+
+  useEffect(() => {
+    if (categories.length === 0) return;
+
+    const resolved = resolveCategorySelection(categories, {
+      categoryId: basicInformation.categoryId,
+      categoryName: basicInformation.category,
+    });
+
+    if (
+      resolved &&
+      (resolved.categoryId !== basicInformation.categoryId ||
+        resolved.category !== basicInformation.category)
+    ) {
+      updateBasicInformation(resolved);
+    }
   }, [
+    categories,
     basicInformation.category,
     basicInformation.categoryId,
     updateBasicInformation,
@@ -186,14 +204,15 @@ export default function CreateEventStep1BasicInfoPage() {
   const handleCategoryChange = (event) => {
     const categoryId = event.target.value;
 
-    const selectedCategory = categories.find(
-      (category) => category.ID === categoryId
-    );
+    const selectedCategory = findCategoryById(categories, categoryId);
 
     updateBasicInformation({
       categoryId,
-      category: selectedCategory?.Name ?? "",
+      category: selectedCategory?.name ?? "",
     });
+    if (validationError) {
+      setValidationError("");
+    }
   };
 
   const handleContinue = () => {
@@ -329,12 +348,24 @@ export default function CreateEventStep1BasicInfoPage() {
                 <select
                   value={basicInformation.categoryId || ""}
                   onChange={handleCategoryChange}
-                  disabled={categoryLoading}
+                  disabled={
+                    categoryLoading ||
+                    Boolean(categoryError) ||
+                    categories.length === 0
+                  }
                   className="w-full bg-[#f9f9ff] border border-[#bcc9c6] rounded-lg px-4 py-2.5 text-sm text-[#141b2b] focus:outline-none focus:border-[#00685f] disabled:opacity-60"
                 >
                   {categoryLoading ? (
                     <option value="">
                       Loading categories...
+                    </option>
+                  ) : categoryError ? (
+                    <option value="">
+                      Failed to load categories
+                    </option>
+                  ) : categories.length === 0 ? (
+                    <option value="">
+                      No active categories available
                     </option>
                   ) : (
                     <>
@@ -344,15 +375,38 @@ export default function CreateEventStep1BasicInfoPage() {
 
                       {categories.map((category) => (
                         <option
-                          key={category.ID}
-                          value={category.ID}
+                          key={category.id}
+                          value={category.id}
                         >
-                          {category.Name}
+                          {category.name}
                         </option>
                       ))}
                     </>
                   )}
                 </select>
+
+                {categoryError && (
+                  <div className="flex items-center justify-between gap-2 text-xs text-[#ba1a1a]">
+                    <span>{categoryError}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCategoryRetryCount((count) => count + 1)
+                      }
+                      className="font-semibold underline hover:text-[#93000a] cursor-pointer shrink-0"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {!categoryLoading &&
+                  !categoryError &&
+                  categories.length === 0 && (
+                    <p className="text-xs text-[#565e74]">
+                      No active event categories are currently available. Please contact an administrator.
+                    </p>
+                  )}
               </div>
 
               {/* Primary Language */}

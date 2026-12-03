@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 )
@@ -40,7 +41,7 @@ func NewRefundUsecase(
 	return &RefundUsecase{
 		transactionManager: transactionManager,
 		refundProvider:     refundProvider,
-		logger:             logger,
+		logger:             appLogger.WithContextRequestID(logger),
 	}
 }
 

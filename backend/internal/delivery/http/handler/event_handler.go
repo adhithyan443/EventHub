@@ -1246,13 +1246,6 @@ func (h *EventHandler) GetEventDetails(c *gin.Context) {
 			})
 
 		default:
-			h.logger.Error(
-				"event_details_handler_failed",
-				"user_id", userID,
-				"event_id", eventID,
-				"error", err,
-			)
-
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"success": false,
 				"message": "failed to fetch event details",
@@ -1705,9 +1698,13 @@ func (h *EventHandler) PublishEvent(c *gin.Context) {
 			})
 
 		case errors.Is(err, eventUsecase.ErrEventNotPublishable):
+			message := "event is not ready to be published"
+			if detail := strings.TrimPrefix(err.Error(), eventUsecase.ErrEventNotPublishable.Error()+": "); detail != "" && detail != err.Error() {
+				message = detail
+			}
 			c.JSON(http.StatusBadRequest, gin.H{
 				"success": false,
-				"message": "event is not ready to be published",
+				"message": message,
 			})
 
 		default:

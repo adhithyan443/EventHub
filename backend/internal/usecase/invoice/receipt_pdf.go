@@ -141,15 +141,21 @@ func (s *ReceiptPDFService) GenerateReceiptPDF(data domain.InvoiceSummaryDTO) ([
 	dateBlockH := float64(len(dateLines)) * dateLineH
 
 	venueDisplay := "Venue: Venue TBA"
-	if data.Event.IsOnline {
-		venueDisplay = "Event Type: Online Event"
-		if data.Event.OnlineDetails != nil && *data.Event.OnlineDetails != "" {
-			venueDisplay += " (" + *data.Event.OnlineDetails + ")"
-		}
-	} else if data.Event.VenueName != nil && *data.Event.VenueName != "" {
+	if data.Event.VenueName != nil && *data.Event.VenueName != "" {
 		venueDisplay = "Venue: " + *data.Event.VenueName
 		if data.Event.VenueAddress != nil && *data.Event.VenueAddress != "" {
 			venueDisplay += ", " + *data.Event.VenueAddress
+		}
+		if data.Event.IsOnline {
+			venueDisplay += " | Online Stream"
+			if data.Event.OnlineDetails != nil && *data.Event.OnlineDetails != "" {
+				venueDisplay += " (" + *data.Event.OnlineDetails + ")"
+			}
+		}
+	} else if data.Event.IsOnline {
+		venueDisplay = "Event Type: Online Event"
+		if data.Event.OnlineDetails != nil && *data.Event.OnlineDetails != "" {
+			venueDisplay += " (" + *data.Event.OnlineDetails + ")"
 		}
 	}
 	venueLines := pdf.SplitLines([]byte(venueDisplay), innerW)

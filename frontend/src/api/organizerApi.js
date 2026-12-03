@@ -57,6 +57,34 @@ export const getOrganizerProfile = async () => {
     return response.data;
 };
 
+// Update business and address details for the authenticated organizer.
+export const updateOrganizerProfile = async (profileData) => {
+    const response = await apiClient.put("/organizers/profile", profileData);
+
+    return response.data;
+};
+
+// Upload or replace organization logo.
+export const uploadOrganizerLogo = async (file) => {
+    const formData = new FormData();
+    formData.append("logo", file);
+
+    const response = await apiClient.post("/organizers/profile/logo", formData, {
+        headers: {
+            "Content-Type": "multipart/form-data",
+        },
+    });
+
+    return response.data;
+};
+
+// Remove organization logo.
+export const removeOrganizerLogo = async () => {
+    const response = await apiClient.delete("/organizers/profile/logo");
+
+    return response.data;
+};
+
 // Get events created by the authenticated organizer.
 export const getOrganizerEvents = async ({
     page = 1,

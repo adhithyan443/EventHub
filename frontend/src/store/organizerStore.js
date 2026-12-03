@@ -4,6 +4,9 @@ import {
   getOrganizerApplication,
   getOrganizerProfile,
   resubmitOrganizerApplication,
+  updateOrganizerProfile,
+  uploadOrganizerLogo,
+  removeOrganizerLogo,
 } from "../api/organizerApi.js";
 
 const DRAFT_STORAGE_KEY = "eventhub_organizer_draft";
@@ -527,6 +530,36 @@ const useOrganizerStore = create((set, get) => ({
 
       return null;
     }
+  },
+
+  updateProfile: async (payload) => {
+    const response = await updateOrganizerProfile(payload);
+    const updatedProfile = response?.data || response;
+    set({
+      profile: updatedProfile,
+      profileError: null,
+    });
+    return updatedProfile;
+  },
+
+  uploadLogo: async (file) => {
+    const response = await uploadOrganizerLogo(file);
+    const updatedProfile = response?.data || response;
+    set({
+      profile: updatedProfile,
+      profileError: null,
+    });
+    return updatedProfile;
+  },
+
+  removeLogo: async () => {
+    const response = await removeOrganizerLogo();
+    const updatedProfile = response?.data || response;
+    set({
+      profile: updatedProfile,
+      profileError: null,
+    });
+    return updatedProfile;
   },
 
 }));

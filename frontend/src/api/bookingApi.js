@@ -25,6 +25,20 @@ export const getBookingById = async (bookingId) => {
 };
 
 /**
+ * Retrieves confirmed online/hybrid meeting link for the authenticated booking owner.
+ * @param {string} bookingId - UUID of the booking
+ * @returns {Promise<{ data: { booking_id: string, event_id: string, event_type: string, online_url: string } }>}
+ */
+export const getBookingMeetingAccess = async (bookingId) => {
+  if (!bookingId) {
+    throw new Error("Booking ID is required.");
+  }
+
+  const response = await apiClient.get(`/bookings/${bookingId}/meeting-link`);
+  return response.data;
+};
+
+/**
  * Retrieves the authoritative QR code image blob for a booking.
  * @param {string} bookingId - UUID of the booking
  * @returns {Promise<Blob>}
@@ -93,16 +107,51 @@ export const downloadBookingPdf = async (bookingId) => {
 };
 
 /**
- * Cancels a booking for the authenticated customer and initiates refund processing if eligible.
+ * Cancels an entire booking or selected individual tickets and initiates refund processing if eligible.
  * @param {string} bookingId - UUID of the booking
+ * @param {string[]} [ticketIds=[]] - Optional list of ticket UUIDs for individual-ticket cancellation
  * @returns {Promise<{ message: string, data: object }>}
  */
-export const cancelBooking = async (bookingId) => {
+export const cancelBooking = async (bookingId, ticketIds = []) => {
   if (!bookingId) {
     throw new Error("Booking ID is required.");
   }
 
-  const response = await apiClient.post(`/bookings/${bookingId}/cancel`);
+  const normalizedIds = Array.isArray(ticketIds)
+    ? ticketIds.map((id) => String(id || "").trim()).filter(Boolean)
+    : [];
+
+  const payload = normalizedIds.length > 0 ? { ticket_ids: normalizedIds } : undefined;
+  const response = await apiClient.post(`/bookings/${bookingId}/cancel`, payload);
+  return response.data;
+};
+
+/**
+ * Retrieves authoritative refund records belonging to an authenticated customer's booking.
+ * @param {string} bookingId - UUID of the booking
+ * @returns {Promise<{ data: Array<object> }>}
+ */
+export const getBookingRefunds = async (bookingId) => {
+  if (!bookingId) {
+    throw new Error("Booking ID is required.");
+  }
+
+  const response = await apiClient.get(`/bookings/${bookingId}/refunds`);
+  return response.data;
+};
+
+/**
+ * Retries a failed or pending refund for an authenticated customer's booking.
+ * @param {string} bookingId - UUID of the booking
+ * @param {string} refundId - UUID of the refund record
+ * @returns {Promise<{ message: string, data: object }>}
+ */
+export const retryBookingRefund = async (bookingId, refundId) => {
+  if (!bookingId || !refundId) {
+    throw new Error("Booking ID and refund ID are required.");
+  }
+
+  const response = await apiClient.post(`/bookings/${bookingId}/refunds/${refundId}/retry`);
   return response.data;
 };
 

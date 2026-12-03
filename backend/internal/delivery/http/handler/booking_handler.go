@@ -151,6 +151,53 @@ func (h *BookingHandler) GetBookingByID(c *gin.Context) {
 	})
 }
 
+// GetBookingMeetingAccess handles GET /api/v1/bookings/:id/meeting-link.
+func (h *BookingHandler) GetBookingMeetingAccess(c *gin.Context) {
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "unauthorized",
+		})
+		return
+	}
+
+	bookingID, err := uuid.Parse(c.Param("id"))
+	if err != nil || bookingID == uuid.Nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "invalid booking ID",
+		})
+		return
+	}
+
+	access, err := h.bookingUsecase.GetBookingMeetingAccess(c.Request.Context(), userID, bookingID)
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrBookingNotFound):
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "booking not found",
+			})
+		case errors.Is(err, domain.ErrMeetingAccessDenied):
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": err.Error(),
+			})
+		case errors.Is(err, domain.ErrMeetingAccessUnavailable), errors.Is(err, domain.ErrEventNotFound):
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "online meeting link is not available for this event",
+			})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to retrieve online meeting link",
+			})
+		}
+		return
+	}
+
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{
+		"data": access,
+	})
+}
+
 // GetBookingQR handles GET /api/v1/bookings/:id/qr.
 func (h *BookingHandler) GetBookingQR(c *gin.Context) {
 	userID, ok := authenticatedUserID(c)
@@ -332,7 +379,7 @@ func (h *BookingHandler) CancelBooking(c *gin.Context) {
 	}
 
 	result, err := h.bookingUsecase.CancelBooking(
-		c.Request.Context(),
+		booking.WithRequestID(c.Request.Context(), getRequestID(c)),
 		userID,
 		bookingID,
 		req.TicketIDs...,
@@ -375,16 +422,17 @@ func (h *BookingHandler) CancelBooking(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "cannot cancel booking because one or more tickets have already been used",
 			})
-		case errors.Is(err, domain.ErrRefundInProgress):
+		case errors.Is(err, domain.ErrRefundInProgress), errors.Is(err, domain.ErrRefundAlreadyProcessed), errors.Is(err, domain.ErrRefundExceedsPayment):
 			c.JSON(http.StatusConflict, gin.H{
-				"error": "a refund is already in progress for this booking",
+				"error": err.Error(),
 			})
 		case errors.Is(err, domain.ErrGatewayRefundFailed):
 			c.JSON(http.StatusBadGateway, gin.H{
-				"error": "payment gateway failed to process refund, please try again",
+				"error": "payment gateway failed to process refund, please retry refund",
 			})
 		default:
 			h.logger.ErrorContext(c.Request.Context(), "booking cancellation failed",
+				slog.String("request_id", getRequestID(c)),
 				slog.String("booking_id", bookingID.String()),
 				slog.String("user_id", userID.String()),
 				slog.Any("error", err),
@@ -399,6 +447,120 @@ func (h *BookingHandler) CancelBooking(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"message": "booking successfully cancelled",
 		"data":    result,
+	})
+}
+
+// GetBookingRefunds handles GET /api/v1/bookings/:id/refunds.
+func (h *BookingHandler) GetBookingRefunds(c *gin.Context) {
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "unauthorized",
+		})
+		return
+	}
+
+	bookingID, err := uuid.Parse(c.Param("id"))
+	if err != nil || bookingID == uuid.Nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "invalid booking ID",
+		})
+		return
+	}
+
+	refunds, err := h.bookingUsecase.GetBookingRefunds(
+		booking.WithRequestID(c.Request.Context(), getRequestID(c)),
+		userID,
+		bookingID,
+	)
+	if err != nil {
+		if errors.Is(err, domain.ErrBookingNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "booking not found",
+			})
+			return
+		}
+		h.logger.ErrorContext(c.Request.Context(), "failed to retrieve booking refunds",
+			slog.String("request_id", getRequestID(c)),
+			slog.String("booking_id", bookingID.String()),
+			slog.String("user_id", userID.String()),
+			slog.Any("error", err),
+		)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "failed to retrieve refunds",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"data": refunds,
+	})
+}
+
+// RetryBookingRefund handles POST /api/v1/bookings/:id/refunds/:refundId/retry.
+func (h *BookingHandler) RetryBookingRefund(c *gin.Context) {
+	userID, ok := authenticatedUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "unauthorized",
+		})
+		return
+	}
+
+	bookingID, err := uuid.Parse(c.Param("id"))
+	if err != nil || bookingID == uuid.Nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "invalid booking ID",
+		})
+		return
+	}
+
+	refundID, err := uuid.Parse(c.Param("refundId"))
+	if err != nil || refundID == uuid.Nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "invalid refund ID",
+		})
+		return
+	}
+
+	refundRecord, err := h.bookingUsecase.RetryBookingRefund(
+		booking.WithRequestID(c.Request.Context(), getRequestID(c)),
+		userID,
+		bookingID,
+		refundID,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrBookingNotFound), errors.Is(err, domain.ErrRefundNotFound):
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": err.Error(),
+			})
+		case errors.Is(err, domain.ErrRefundInProgress), errors.Is(err, domain.ErrRefundAlreadyProcessed), errors.Is(err, domain.ErrRefundExceedsPayment):
+			c.JSON(http.StatusConflict, gin.H{
+				"error": err.Error(),
+			})
+		case errors.Is(err, domain.ErrGatewayRefundFailed):
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error": "payment gateway failed to process refund, please try again",
+			})
+		default:
+			h.logger.ErrorContext(c.Request.Context(), "booking refund retry failed",
+				slog.String("request_id", getRequestID(c)),
+				slog.String("booking_id", bookingID.String()),
+				slog.String("refund_id", refundID.String()),
+				slog.String("user_id", userID.String()),
+				slog.Any("error", err),
+			)
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to retry refund",
+			})
+		}
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "refund processed",
+		"data":    refundRecord,
 	})
 }
 

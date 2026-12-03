@@ -100,6 +100,8 @@ type AdminEventPaymentSummary struct {
 	GrossCapturedAmount                decimal.Decimal `json:"gross_captured_amount"`
 	TotalRefundedAmount                decimal.Decimal `json:"total_refunded_amount"`
 	NetCapturedAmount                  decimal.Decimal `json:"net_captured_amount"`
+	ExceptionalCapturedAmount          decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount          decimal.Decimal `json:"exceptional_refunded_amount"`
 	Currency                           string          `json:"currency"`
 	PendingPaymentsCount               int64           `json:"pending_payments_count"`
 	FailedPaymentsCount                int64           `json:"failed_payments_count"`
@@ -109,13 +111,15 @@ type AdminEventPaymentSummary struct {
 }
 
 type AdminOverallPaymentSummary struct {
-	TotalEvents              int64           `json:"total_events"`
-	GrossCapturedAmount      decimal.Decimal `json:"gross_captured_amount"`
-	TotalRefundedAmount      decimal.Decimal `json:"total_refunded_amount"`
-	NetCapturedAmount        decimal.Decimal `json:"net_captured_amount"`
-	Currency                 string          `json:"currency"`
-	RefundRequiredCount      int64           `json:"refund_required_count"`
-	UnallocatedCapturedCount int64           `json:"unallocated_captured_count"`
+	TotalEvents               int64           `json:"total_events"`
+	GrossCapturedAmount       decimal.Decimal `json:"gross_captured_amount"`
+	TotalRefundedAmount       decimal.Decimal `json:"total_refunded_amount"`
+	NetCapturedAmount         decimal.Decimal `json:"net_captured_amount"`
+	ExceptionalCapturedAmount decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount decimal.Decimal `json:"exceptional_refunded_amount"`
+	Currency                  string          `json:"currency"`
+	RefundRequiredCount       int64           `json:"refund_required_count"`
+	UnallocatedCapturedCount  int64           `json:"unallocated_captured_count"`
 }
 
 type AdminEventPaymentSummaryResult struct {
@@ -243,6 +247,8 @@ type OrganizerEventPaymentSummary struct {
 	GrossCapturedAmount                decimal.Decimal `json:"gross_captured_amount"`
 	TotalRefundedAmount                decimal.Decimal `json:"total_refunded_amount"`
 	NetCapturedAmount                  decimal.Decimal `json:"net_captured_amount"`
+	ExceptionalCapturedAmount          decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount          decimal.Decimal `json:"exceptional_refunded_amount"`
 	NetTicketSales                     decimal.Decimal `json:"net_ticket_sales"`
 	PlatformFees                       decimal.Decimal `json:"platform_fees"`
 	OrganizerEarnings                  decimal.Decimal `json:"organizer_earnings"`
@@ -260,6 +266,8 @@ type OrganizerPaymentOverview struct {
 	GrossCapturedAmount                decimal.Decimal `json:"gross_captured_amount"`
 	TotalRefundedAmount                decimal.Decimal `json:"total_refunded_amount"`
 	NetCapturedAmount                  decimal.Decimal `json:"net_captured_amount"`
+	ExceptionalCapturedAmount          decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount          decimal.Decimal `json:"exceptional_refunded_amount"`
 	TotalTicketsSold                   int64           `json:"total_tickets_sold"`
 	TotalTicketSalesAmount             decimal.Decimal `json:"total_ticket_sales_amount"`
 	TotalPlatformFees                  decimal.Decimal `json:"total_platform_fees"`

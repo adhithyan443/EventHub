@@ -125,7 +125,9 @@ func (h *ReservationHandler) CreateReservation(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrInvalidReservationRequest):
-			c.Error(appErrors.NewValidationError("invalid reservation request"))
+			c.Error(appErrors.NewValidationError(
+				lifecycleValidationMessage(err, "invalid reservation request"),
+			))
 
 		case errors.Is(err, domain.ErrEventNotPublic):
 			c.Error(appErrors.NewForbiddenError(

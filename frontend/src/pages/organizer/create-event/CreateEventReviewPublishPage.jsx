@@ -26,7 +26,7 @@ import {
 import notify from "../../../utils/toast";
 import {
   isUUID,
-  parseDeadlineHours,
+  buildCancellationPayload,
   extractEventId,
   formatSubmissionErrorMessage,
   validateEventForDraft,
@@ -93,9 +93,7 @@ export default function CreateEventReviewPublishPage() {
   // Construct preview event object matching EventDetailsPage.jsx data shape
   const previewEvent = useMemo(() => {
     const cancellation = eventDetails?.cancellationPolicy || {};
-    const cancellationDeadlineHours = parseDeadlineHours(
-      cancellation.cancellationDeadline
-    );
+    const cancellationPayload = buildCancellationPayload(cancellation);
 
     const mappedTicketTypes = showSeatedLayout
       ? seatingCategories.map((cat, idx) => {
@@ -203,10 +201,10 @@ export default function CreateEventReviewPublishPage() {
         SalesEndDate: ticketSalesSettings.salesEndDate || "",
       },
       Cancellation: {
-        CancellationAllowed: Boolean(cancellation.allowCancellation),
-        CancellationDeadlineHours: cancellationDeadlineHours,
-        RefundPolicy: cancellation.refundPolicy || "NO_REFUND",
-        RefundPercentage: Number(cancellation.refundPercentage || 0),
+        CancellationAllowed: cancellationPayload.cancellation_allowed,
+        CancellationDeadlineHours: cancellationPayload.cancellation_deadline_hours,
+        RefundPolicy: cancellationPayload.refund_policy,
+        RefundPercentage: cancellationPayload.refund_percentage,
       },
       Contact: {
         Name: eventDetails.contactInformation?.name || "",
@@ -243,12 +241,9 @@ export default function CreateEventReviewPublishPage() {
   ]);
 
   const buildEventFormData = () => {
-    const cancellationAllowed = Boolean(
-      eventDetails?.cancellationPolicy?.allowCancellation
+    const cancellationPayload = buildCancellationPayload(
+      eventDetails?.cancellationPolicy
     );
-    const deadlineHours = cancellationAllowed
-      ? parseDeadlineHours(eventDetails?.cancellationPolicy?.cancellationDeadline)
-      : 0;
 
     const ageRestriction = parseAgeRestriction(basicInformation.ageRestriction);
 
@@ -326,14 +321,10 @@ export default function CreateEventReviewPublishPage() {
       booking_limit_per_user: Number(
         ticketSalesSettings.maxTicketsPerBooking || 1
       ),
-      cancellation_allowed: cancellationAllowed,
-      cancellation_deadline_hours: deadlineHours,
-      refund_policy: cancellationAllowed
-        ? eventDetails.cancellationPolicy.refundPolicy
-        : "",
-      refund_percentage: cancellationAllowed
-        ? Number(eventDetails.cancellationPolicy.refundPercentage || 0)
-        : 0,
+      cancellation_allowed: cancellationPayload.cancellation_allowed,
+      cancellation_deadline_hours: cancellationPayload.cancellation_deadline_hours,
+      refund_policy: cancellationPayload.refund_policy,
+      refund_percentage: cancellationPayload.refund_percentage,
       venue: isOnline
         ? {
             google_place_id: "",

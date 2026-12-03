@@ -15,6 +15,7 @@ import (
 var (
 	ErrInvalidCheckInRequest   = errors.New("invalid check-in request")
 	ErrOrganizerNotAuthorized  = errors.New("organizer is not authorized for this event")
+	ErrEventCheckInNotAllowed  = errors.New("event is not eligible for ticket check-in")
 	ErrBookingAlreadyCheckedIn = fmt.Errorf("%w: all tickets for this booking have already been checked in", domain.ErrTicketNotValid)
 	ErrBookingNotEligible      = fmt.Errorf("%w: booking is not eligible for check-in", domain.ErrTicketNotValid)
 	ErrBookingEventMismatch    = errors.New("booking does not belong to this event")
@@ -70,9 +71,11 @@ type ManualBookingLookupResult struct {
 }
 
 type CheckInUseCase struct {
-	txManager domain.TransactionManager
-	qrService *QRService
-	logger    *slog.Logger
+	txManager   domain.TransactionManager
+	qrService   *QRService
+	logger      *slog.Logger
+	appLocation *time.Location
+	nowFunc     func() time.Time
 }
 
 func NewCheckInUseCase(
@@ -80,11 +83,38 @@ func NewCheckInUseCase(
 	qrService *QRService,
 	logger *slog.Logger,
 ) *CheckInUseCase {
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &CheckInUseCase{
-		txManager: txManager,
-		qrService: qrService,
-		logger:    logger,
+		txManager:   txManager,
+		qrService:   qrService,
+		logger:      logger,
+		appLocation: defaultLoc,
 	}
+}
+
+func (uc *CheckInUseCase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		uc.appLocation = loc
+	}
+}
+
+func (uc *CheckInUseCase) SetNowFunc(fn func() time.Time) {
+	uc.nowFunc = fn
+}
+
+func (uc *CheckInUseCase) appLoc() *time.Location {
+	if uc.appLocation != nil {
+		return uc.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (uc *CheckInUseCase) now() time.Time {
+	if uc.nowFunc != nil {
+		return uc.nowFunc().In(uc.appLoc())
+	}
+	return time.Now().In(uc.appLoc())
 }
 
 func (uc *CheckInUseCase) CheckIn(
@@ -144,6 +174,11 @@ func (uc *CheckInUseCase) CheckIn(
 		// 3c. Verify event ownership and organizer authorization.
 		if event.OrganizerID != organizer.ID {
 			return ErrOrganizerNotAuthorized
+		}
+
+		// 3d. Enforce publication and lifecycle check-in rules (allow UPCOMING and ONGOING PUBLISHED events only).
+		if err := uc.validateEventCheckInEligibility(ctx, tx, event); err != nil {
+			return err
 		}
 
 		usedAt := time.Now().UTC()
@@ -229,12 +264,7 @@ func (uc *CheckInUseCase) CheckIn(
 	})
 
 	if err != nil {
-		uc.logger.ErrorContext(ctx, "ticket check-in failed",
-			slog.String("user_id", userID.String()),
-			slog.String("event_id", eventID.String()),
-			slog.Bool("is_booking_qr", isBookingQR),
-			slog.String("error", err.Error()),
-		)
+		uc.logFailure(ctx, "ticket check-in failed", userID, eventID, isBookingQR, true, err)
 		return nil, err
 	}
 
@@ -387,6 +417,10 @@ func (uc *CheckInUseCase) LookupManualBooking(
 			return ErrOrganizerNotAuthorized
 		}
 
+		if err := uc.validateEventCheckInEligibility(ctx, tx, event); err != nil {
+			return err
+		}
+
 		booking, err := tx.BookingRepository().FindByBookingNumber(ctx, normRef)
 		if err != nil {
 			return err
@@ -500,11 +534,7 @@ func (uc *CheckInUseCase) LookupManualBooking(
 	})
 
 	if err != nil {
-		uc.logger.WarnContext(ctx, "manual booking lookup failed",
-			slog.String("user_id", userID.String()),
-			slog.String("event_id", eventID.String()),
-			slog.String("error", err.Error()),
-		)
+		uc.logFailure(ctx, "manual booking lookup failed", userID, eventID, false, false, err)
 		return nil, err
 	}
 
@@ -538,6 +568,10 @@ func (uc *CheckInUseCase) ConfirmManualBooking(
 
 		if event.OrganizerID != organizer.ID {
 			return ErrOrganizerNotAuthorized
+		}
+
+		if err := uc.validateEventCheckInEligibility(ctx, tx, event); err != nil {
+			return err
 		}
 
 		booking, err := tx.BookingRepository().FindByBookingNumber(ctx, normRef)
@@ -574,11 +608,7 @@ func (uc *CheckInUseCase) ConfirmManualBooking(
 	})
 
 	if err != nil {
-		uc.logger.WarnContext(ctx, "manual booking check-in failed",
-			slog.String("user_id", userID.String()),
-			slog.String("event_id", eventID.String()),
-			slog.String("error", err.Error()),
-		)
+		uc.logFailure(ctx, "manual booking check-in failed", userID, eventID, false, false, err)
 		return nil, err
 	}
 
@@ -632,4 +662,135 @@ func normalizeBookingReference(ref string) string {
 		return "EVH-" + strings.ToLower(trimmed[4:])
 	}
 	return strings.ToLower(trimmed)
+}
+
+func (uc *CheckInUseCase) validateEventCheckInEligibility(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	event *domain.Event,
+) error {
+	if event == nil {
+		return domain.ErrEventNotFound
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(event.Status))
+	switch status {
+	case domain.EventStatusDraft:
+		if uc.logger != nil {
+			uc.logger.WarnContext(ctx, "ticket check-in rejected: draft event",
+				slog.String("event_id", event.ID.String()),
+				slog.String("status", status),
+			)
+		}
+		return fmt.Errorf("%w: draft events cannot be checked in", ErrEventCheckInNotAllowed)
+
+	case domain.EventStatusCancelled:
+		if uc.logger != nil {
+			uc.logger.WarnContext(ctx, "ticket check-in rejected: cancelled event",
+				slog.String("event_id", event.ID.String()),
+				slog.String("status", status),
+			)
+		}
+		return fmt.Errorf("%w: cancelled events cannot be checked in", ErrEventCheckInNotAllowed)
+
+	case domain.EventStatusPublished:
+		scheduleRepo := tx.EventScheduleRepository()
+		if scheduleRepo == nil {
+			if uc.logger != nil {
+				uc.logger.WarnContext(ctx, "ticket check-in rejected: event schedule repository unavailable",
+					slog.String("event_id", event.ID.String()),
+				)
+			}
+			return fmt.Errorf("%w: event schedule is missing or invalid", ErrEventCheckInNotAllowed)
+		}
+
+		schedule, err := scheduleRepo.FindByEventID(event.ID)
+		if err != nil {
+			if uc.logger != nil {
+				uc.logger.WarnContext(ctx, "ticket check-in rejected: event schedule lookup failed",
+					slog.String("event_id", event.ID.String()),
+					slog.String("error", err.Error()),
+				)
+			}
+			return fmt.Errorf("%w: event schedule is missing or invalid", ErrEventCheckInNotAllowed)
+		}
+
+		lifecycle, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, uc.now(), uc.appLoc())
+		if lcErr != nil {
+			if uc.logger != nil {
+				uc.logger.WarnContext(ctx, "ticket check-in rejected: invalid or missing event schedule",
+					slog.String("event_id", event.ID.String()),
+					slog.String("error", lcErr.Error()),
+				)
+			}
+			return fmt.Errorf("%w: event schedule is missing or invalid", ErrEventCheckInNotAllowed)
+		}
+
+		if lifecycle == domain.EventLifecycleCompleted {
+			if uc.logger != nil {
+				uc.logger.WarnContext(ctx, "ticket check-in rejected: completed event",
+					slog.String("event_id", event.ID.String()),
+					slog.String("lifecycle", lifecycle),
+				)
+			}
+			return fmt.Errorf("%w: completed events cannot be checked in", ErrEventCheckInNotAllowed)
+		}
+
+		if lifecycle == domain.EventLifecycleUpcoming || lifecycle == domain.EventLifecycleOngoing {
+			return nil
+		}
+
+		return fmt.Errorf("%w: event lifecycle %s is not eligible for check-in", ErrEventCheckInNotAllowed, lifecycle)
+
+	default:
+		if uc.logger != nil {
+			uc.logger.WarnContext(ctx, "ticket check-in rejected: unsupported event status",
+				slog.String("event_id", event.ID.String()),
+				slog.String("status", status),
+			)
+		}
+		return fmt.Errorf("%w: event status is not eligible for check-in", ErrEventCheckInNotAllowed)
+	}
+}
+
+func isExpectedCheckInRejection(err error) bool {
+	return errors.Is(err, ErrInvalidCheckInRequest) ||
+		errors.Is(err, ErrOrganizerNotAuthorized) ||
+		errors.Is(err, ErrBookingEventMismatch) ||
+		errors.Is(err, domain.ErrTicketNotValid) ||
+		errors.Is(err, domain.ErrTicketNotFound) ||
+		errors.Is(err, domain.ErrBookingNotFound) ||
+		errors.Is(err, domain.ErrEventNotFound) ||
+		errors.Is(err, domain.ErrOrganizerNotFound)
+}
+
+func (uc *CheckInUseCase) logFailure(
+	ctx context.Context,
+	msg string,
+	userID uuid.UUID,
+	eventID uuid.UUID,
+	isBookingQR bool,
+	includeQR bool,
+	err error,
+) {
+	// validateEventCheckInEligibility already emits structured WARN logs for ErrEventCheckInNotAllowed.
+	if uc.logger == nil || err == nil || errors.Is(err, ErrEventCheckInNotAllowed) {
+		return
+	}
+
+	attrs := []any{
+		slog.String("user_id", userID.String()),
+		slog.String("event_id", eventID.String()),
+	}
+	if includeQR {
+		attrs = append(attrs, slog.Bool("is_booking_qr", isBookingQR))
+	}
+	attrs = append(attrs, slog.String("error", err.Error()))
+
+	if isExpectedCheckInRejection(err) {
+		uc.logger.WarnContext(ctx, msg, attrs...)
+		return
+	}
+
+	uc.logger.ErrorContext(ctx, msg, attrs...)
 }

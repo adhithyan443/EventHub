@@ -2,11 +2,13 @@ package handler
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +31,7 @@ type mockOrganizerBookingService struct {
 	bookingDetailErr    error
 	listAttendeesResult *domain.OrganizerAttendeeListResult
 	listAttendeesErr    error
+	streamAttendeesErr  error
 	attendeeStatsResult *domain.OrganizerAttendeeStats
 	attendeeStatsErr    error
 
@@ -74,6 +77,22 @@ func (m *mockOrganizerBookingService) ListAttendees(ctx context.Context, userID 
 	return m.listAttendeesResult, nil
 }
 
+func (m *mockOrganizerBookingService) StreamAttendees(ctx context.Context, userID uuid.UUID, filter domain.OrganizerAttendeeFilter, fn func(domain.OrganizerAttendeeListItem) error) error {
+	m.capturedUserID = userID
+	m.capturedAFilter = filter
+	if m.streamAttendeesErr != nil {
+		return m.streamAttendeesErr
+	}
+	if m.listAttendeesResult != nil && fn != nil {
+		for _, item := range m.listAttendeesResult.Attendees {
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (m *mockOrganizerBookingService) GetAttendeeStats(ctx context.Context, userID uuid.UUID, filter domain.OrganizerAttendeeFilter) (*domain.OrganizerAttendeeStats, error) {
 	m.capturedUserID = userID
 	m.capturedAFilter = filter
@@ -108,6 +127,7 @@ func setupTestRouter(svc OrganizerBookingService, authenticatedUser *uuid.UUID) 
 	attendees := api.Group("/attendees")
 	{
 		attendees.GET("/stats", h.GetAttendeeStats)
+		attendees.GET("/export", h.ExportAttendees)
 		attendees.GET("", h.ListAttendees)
 	}
 
@@ -513,5 +533,131 @@ func TestOrganizerBookingHandler_RouteResolution(t *testing.T) {
 		json.Unmarshal(w.Body.Bytes(), &resp)
 		data := resp["data"].(map[string]interface{})
 		assert.Equal(t, float64(5), data["total_issued_tickets"])
+	})
+}
+
+func TestOrganizerBookingHandler_ExportAttendees(t *testing.T) {
+	userID := uuid.New()
+	eventID := uuid.New()
+
+	t.Run("exports more than 100 attendees with CSV headers and formula injection neutralization", func(t *testing.T) {
+		attendees := make([]domain.OrganizerAttendeeListItem, 105)
+		usedAt := time.Date(2026, 6, 15, 10, 30, 0, 0, time.UTC)
+		for i := range attendees {
+			attendees[i] = domain.OrganizerAttendeeListItem{
+				TicketID:      uuid.New(),
+				TicketCode:    "TCK-CSV",
+				BookingNumber: "BK-CSV",
+				Customer: domain.OrganizerCustomerSummary{
+					ID:       uuid.New(),
+					FullName: "Alice",
+					Email:    "alice@example.com",
+				},
+				Event: domain.OrganizerEventSummary{
+					ID:        eventID,
+					Title:     "Summit",
+					EventType: domain.EventTypeHybrid,
+				},
+				TicketTypeName: "VIP",
+				SeatLabel:      "Row A, Seat 1",
+				Price:          decimal.NewFromInt(500),
+				Status:         domain.TicketStatusValid,
+				IssuedAt:       usedAt,
+			}
+		}
+		// Inject dangerous formula payloads on first 6 rows.
+		attendees[0].Customer.FullName = "=cmd|' /C calc'!A0"
+		attendees[1].Customer.Email = "+attacker@evil.com"
+		attendees[2].Event.Title = "-SUM(1,1)"
+		attendees[3].TicketTypeName = "@HYPERLINK(\"http://evil\")"
+		attendees[4].SeatLabel = "\t=1+1"
+		attendees[5].Customer.FullName = " =IMPORTXML()"
+		attendees[6].Status = domain.TicketStatusUsed
+		attendees[6].UsedAt = &usedAt
+
+		mockSvc := &mockOrganizerBookingService{
+			listAttendeesResult: &domain.OrganizerAttendeeListResult{
+				Attendees: attendees,
+			},
+		}
+		router := setupTestRouter(mockSvc, &userID)
+
+		req, _ := http.NewRequest("GET", "/api/v1/organizers/attendees/export?event_id="+eventID.String()+"&check_in_status=ALL&search=Alice", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Header().Get("Content-Type"), "text/csv; charset=utf-8")
+		assert.Contains(t, w.Header().Get("Content-Disposition"), "attachment; filename=")
+		assert.Contains(t, w.Header().Get("Content-Disposition"), ".csv")
+		assert.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+		assert.Equal(t, userID, mockSvc.capturedUserID)
+		require.NotNil(t, mockSvc.capturedAFilter.EventID)
+		assert.Equal(t, eventID, *mockSvc.capturedAFilter.EventID)
+		assert.Equal(t, "ALL", mockSvc.capturedAFilter.CheckInStatus)
+		assert.Equal(t, "Alice", mockSvc.capturedAFilter.Search)
+
+		body := strings.TrimPrefix(w.Body.String(), "\xEF\xBB\xBF")
+		records, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+		require.NoError(t, err)
+		require.Len(t, records, 106) // 1 header + 105 data rows (>100 limit)
+
+		assert.Equal(t, "'=cmd|' /C calc'!A0", records[1][2])
+		assert.Equal(t, "'+attacker@evil.com", records[2][3])
+		assert.Equal(t, "'-SUM(1,1)", records[3][4])
+		assert.Equal(t, "'@HYPERLINK(\"http://evil\")", records[4][6])
+		assert.Equal(t, "'\t=1+1", records[5][7])
+		assert.Equal(t, "' =IMPORTXML()", records[6][2])
+		assert.Equal(t, "Checked In", records[7][8])
+		assert.Equal(t, "Not Checked In", records[1][8])
+		assert.Equal(t, "HYBRID", records[1][5])
+		assert.Equal(t, "500.00", records[1][11])
+	})
+
+	t.Run("empty guest list still downloads valid CSV header row", func(t *testing.T) {
+		mockSvc := &mockOrganizerBookingService{
+			listAttendeesResult: &domain.OrganizerAttendeeListResult{
+				Attendees: []domain.OrganizerAttendeeListItem{},
+			},
+		}
+		router := setupTestRouter(mockSvc, &userID)
+
+		req, _ := http.NewRequest("GET", "/api/v1/organizers/attendees/export", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		body := strings.TrimPrefix(w.Body.String(), "\xEF\xBB\xBF")
+		records, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+		require.NoError(t, err)
+		require.Len(t, records, 1)
+		assert.Equal(t, "Ticket Code", records[0][0])
+	})
+
+	t.Run("unauthorized event ownership returns 403 JSON before CSV headers", func(t *testing.T) {
+		mockSvc := &mockOrganizerBookingService{
+			streamAttendeesErr: booking.ErrUnauthorizedEvent,
+		}
+		router := setupTestRouter(mockSvc, &userID)
+
+		req, _ := http.NewRequest("GET", "/api/v1/organizers/attendees/export?event_id="+eventID.String(), nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusForbidden, w.Code)
+		assert.Empty(t, w.Header().Get("Content-Disposition"))
+		assert.Contains(t, w.Body.String(), "event does not belong to authenticated organizer")
+	})
+
+	t.Run("invalid event_id returns 400 validation error", func(t *testing.T) {
+		mockSvc := &mockOrganizerBookingService{}
+		router := setupTestRouter(mockSvc, &userID)
+
+		req, _ := http.NewRequest("GET", "/api/v1/organizers/attendees/export?event_id=not-a-uuid", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Empty(t, w.Header().Get("Content-Disposition"))
 	})
 }

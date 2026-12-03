@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -511,45 +512,110 @@ func (r *bookingRepository) GetBookingStatsByEventID(
 	db := r.db.WithContext(ctx)
 
 	type bookingAgg struct {
-		TotalBookings     int64           `gorm:"column:total_bookings"`
-		ConfirmedBookings int64           `gorm:"column:confirmed_bookings"`
-		CancelledBookings int64           `gorm:"column:cancelled_bookings"`
-		TotalRevenue      decimal.Decimal `gorm:"column:total_revenue"`
+		TotalBookings             int64           `gorm:"column:total_bookings"`
+		ConfirmedBookings         int64           `gorm:"column:confirmed_bookings"`
+		CancelledBookings         int64           `gorm:"column:cancelled_bookings"`
+		TicketsSold               int64           `gorm:"column:tickets_sold"`
+		GrossCapturedRevenue      decimal.Decimal `gorm:"column:gross_captured_revenue"`
+		TotalRefundedAmount       decimal.Decimal `gorm:"column:total_refunded_amount"`
+		ExceptionalCapturedAmount decimal.Decimal `gorm:"column:exceptional_captured_amount"`
+		ExceptionalRefundedAmount decimal.Decimal `gorm:"column:exceptional_refunded_amount"`
 	}
+
+	selectClause := fmt.Sprintf(`
+		COUNT(*) AS total_bookings,
+		COUNT(CASE WHEN b.status = 'CONFIRMED' THEN 1 END) AS confirmed_bookings,
+		COUNT(CASE WHEN b.status = 'CANCELLED' THEN 1 END) AS cancelled_bookings,
+		COALESCE(SUM(%s), 0) AS tickets_sold,
+		COALESCE(SUM(%s), 0) AS gross_captured_revenue,
+		COALESCE(SUM(%s), 0) AS total_refunded_amount,
+		COALESCE(SUM(%s), 0) AS exceptional_captured_amount,
+		COALESCE(SUM(%s), 0) AS exceptional_refunded_amount
+	`,
+		authoritativeActiveTicketsForBookingExprSQL,
+		primaryCapturedPaymentAmountExprSQL,
+		eligibleBookingRefundedAmountExprSQL,
+		exceptionalCapturedPaymentAmountExprSQL,
+		exceptionalBookingRefundedAmountExprSQL,
+	)
 
 	var agg bookingAgg
-	err := db.Model(&models.BookingModel{}).
-		Select(`
-			COUNT(*) as total_bookings,
-			COUNT(CASE WHEN status = 'CONFIRMED' THEN 1 END) as confirmed_bookings,
-			COUNT(CASE WHEN status = 'CANCELLED' THEN 1 END) as cancelled_bookings,
-			COALESCE(SUM(CASE WHEN status = 'CONFIRMED' THEN total ELSE 0 END), 0) as total_revenue
-		`).
-		Where("event_id = ?", eventID).
+	err := db.Table("bookings b").
+		Select(selectClause).
+		Where("b.event_id = ? AND b.deleted_at IS NULL", eventID).
 		Scan(&agg).Error
 	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to get booking stats for event", "event_id", eventID, "error", err)
 		return stats, err
 	}
 
-	var ticketsSold int64
-	err = db.Table("booking_items bi").
-		Joins("JOIN bookings b ON b.id = bi.booking_id").
-		Where("b.event_id = ? AND b.status = ? AND b.deleted_at IS NULL", eventID, domain.BookingStatusConfirmed).
-		Select("COALESCE(SUM(bi.quantity), 0)").
-		Scan(&ticketsSold).Error
-	if err != nil {
-		r.logger.ErrorContext(ctx, "failed to get tickets sold for event", "event_id", eventID, "error", err)
-		return stats, err
-	}
+	netCaptured := computeOrganizerNetCaptured(agg.GrossCapturedRevenue, agg.TotalRefundedAmount)
 
 	stats.TotalBookings = agg.TotalBookings
 	stats.ConfirmedBookings = agg.ConfirmedBookings
 	stats.CancelledBookings = agg.CancelledBookings
-	stats.TotalRevenue = agg.TotalRevenue
-	stats.TicketsSold = ticketsSold
+	stats.TicketsSold = agg.TicketsSold
+	stats.GrossCapturedRevenue = agg.GrossCapturedRevenue
+	stats.TotalRefundedAmount = agg.TotalRefundedAmount
+	stats.NetCapturedRevenue = netCaptured
+	stats.ExceptionalCapturedAmount = agg.ExceptionalCapturedAmount
+	stats.ExceptionalRefundedAmount = agg.ExceptionalRefundedAmount
+	// TotalRevenue preserves gross captured revenue semantics for existing consumers.
+	stats.TotalRevenue = agg.GrossCapturedRevenue
 
 	return stats, nil
+}
+
+func (r *bookingRepository) GetConfirmedSoldByTicketTypeByEventID(
+	ctx context.Context,
+	eventID uuid.UUID,
+) (map[uuid.UUID]int, error) {
+	type tierSoldRow struct {
+		TicketTypeID uuid.UUID `gorm:"column:ticket_type_id"`
+		SoldQuantity int       `gorm:"column:sold_quantity"`
+	}
+
+	query := fmt.Sprintf(`
+		SELECT ticket_type_id, COALESCE(SUM(sold_quantity), 0) AS sold_quantity
+		FROM (
+			SELECT t.ticket_type_id AS ticket_type_id, COUNT(t.id) AS sold_quantity
+			FROM tickets t
+			INNER JOIN bookings b ON b.id = t.booking_id
+			WHERE b.event_id = ?
+			  AND b.deleted_at IS NULL
+			  AND b.status IN ('CONFIRMED', 'PARTIALLY_CANCELLED')
+			  AND t.ticket_type_id IS NOT NULL
+			  AND t.status IN ('VALID', 'USED')
+			  AND %s
+			GROUP BY t.ticket_type_id
+
+			UNION ALL
+
+			SELECT bi.ticket_type_id AS ticket_type_id, COALESCE(SUM(bi.quantity), 0) AS sold_quantity
+			FROM booking_items bi
+			INNER JOIN bookings b ON b.id = bi.booking_id
+			WHERE b.event_id = ?
+			  AND b.deleted_at IS NULL
+			  AND b.status = 'CONFIRMED'
+			  AND bi.ticket_type_id IS NOT NULL
+			  AND %s
+			  AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.booking_id = b.id)
+			  AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.booking_id = b.id AND r.status = 'SUCCESS')
+			GROUP BY bi.ticket_type_id
+		) AS tier_counts
+		GROUP BY ticket_type_id
+	`, authoritativeSuccessfulPaymentExistsSQL, authoritativeSuccessfulPaymentExistsSQL)
+
+	var rows []tierSoldRow
+	if err := r.db.WithContext(ctx).Raw(query, eventID, eventID).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+
+	result := make(map[uuid.UUID]int, len(rows))
+	for _, row := range rows {
+		result[row.TicketTypeID] = row.SoldQuantity
+	}
+
+	return result, nil
 }
 
 func bookingToModel(booking *domain.Booking) *models.BookingModel {

@@ -2,6 +2,10 @@ import { useState, useEffect, useCallback } from "react";
 import { getAdminPayments, getAdminEventPaymentSummaries } from "../../api/adminPaymentApi";
 import PaymentDetailDrawer from "../../components/admin/PaymentDetailDrawer";
 import notify from "../../utils/toast";
+import {
+  normalizeAdminOverallPaymentSummary,
+  resolveAdminOverallSummaryState,
+} from "../../utils/paymentSummary";
 
 const PAYMENT_STATUS_OPTIONS = [
   { value: "ALL", label: "All Payment Statuses" },
@@ -78,15 +82,7 @@ export default function AdminPaymentsPage() {
   // View 1: By Event State
   // ---------------------------------------------------------------------------
   const [eventSummaries, setEventSummaries] = useState([]);
-  const [overallSummary, setOverallSummary] = useState({
-    total_events: 0,
-    gross_captured_amount: "0.00",
-    total_refunded_amount: "0.00",
-    net_captured_amount: "0.00",
-    currency: "INR",
-    refund_required_count: 0,
-    unallocated_captured_count: 0,
-  });
+  const [overallSummary, setOverallSummary] = useState(null);
   const [eventTotalRecords, setEventTotalRecords] = useState(0);
   const [eventTotalPages, setEventTotalPages] = useState(1);
   const [eventPage, setEventPage] = useState(1);
@@ -162,15 +158,11 @@ export default function AdminPaymentsPage() {
         setEventSummaries(list);
 
         if (res.data.overall_summary) {
-          setOverallSummary({
-            total_events: res.data.overall_summary.total_events ?? 0,
-            gross_captured_amount: res.data.overall_summary.gross_captured_amount ?? "0.00",
-            total_refunded_amount: res.data.overall_summary.total_refunded_amount ?? "0.00",
-            net_captured_amount: res.data.overall_summary.net_captured_amount ?? "0.00",
-            currency: res.data.overall_summary.currency || "INR",
-            refund_required_count: res.data.overall_summary.refund_required_count ?? 0,
-            unallocated_captured_count: res.data.overall_summary.unallocated_captured_count ?? 0,
-          });
+          setOverallSummary(
+            normalizeAdminOverallPaymentSummary(res.data.overall_summary)
+          );
+        } else {
+          setOverallSummary(null);
         }
 
         setEventTotalRecords(
@@ -181,6 +173,7 @@ export default function AdminPaymentsPage() {
         );
       } else {
         setEventSummaries([]);
+        setOverallSummary(null);
         setEventTotalRecords(0);
         setEventTotalPages(1);
       }
@@ -191,6 +184,7 @@ export default function AdminPaymentsPage() {
         err.response?.data?.message || err.message || "Failed to load event payment summaries.";
       setEventError(msg);
       setEventSummaries([]);
+      setOverallSummary(null);
       setEventTotalRecords(0);
       setEventTotalPages(1);
     } finally {
@@ -460,118 +454,197 @@ export default function AdminPaymentsPage() {
             )}
 
             {/* Overall Financial Summary Cards (Strictly Populated from overall_summary) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
-              {/* Card 1: Gross Captured */}
-              <div className="bg-[#f9f9ff] border border-[#bcc9c6] rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
-                <div>
-                  <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide mb-1">
-                    Gross Captured
-                  </div>
-                  <div className="text-[#141b2b] text-2xl font-bold tracking-tight">
-                    {formatCurrency(overallSummary.gross_captured_amount, overallSummary.currency)}
-                  </div>
-                </div>
-                <div className="text-xs mt-2 font-medium text-[#6d7a77]">
-                  Captured before refunds ({overallSummary.total_events?.toLocaleString("en-IN") ?? 0} events)
-                </div>
-              </div>
+            {(() => {
+              const overallState = resolveAdminOverallSummaryState({
+                loading: eventLoading,
+                error: eventError,
+                overallSummary,
+              });
+              const summary = overallState.summary;
+              const isUnavailable =
+                overallState.status === "error" ||
+                overallState.status === "unavailable";
+              const isPending = overallState.status === "loading";
+              const renderMetric = (fn) =>
+                isPending ? "—" : isUnavailable ? "Unavailable" : fn(summary);
 
-              {/* Card 2: Total Refunded */}
-              <div className="bg-[#f9f9ff] border border-[#bcc9c6] rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
-                <div>
-                  <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide mb-1">
-                    Total Refunded
-                  </div>
-                  <div className={`text-2xl font-bold tracking-tight ${parseFloat(overallSummary.total_refunded_amount || "0") > 0 ? "text-[#7e22ce]" : "text-[#141b2b]"}`}>
-                    {formatCurrency(overallSummary.total_refunded_amount, overallSummary.currency)}
-                  </div>
-                </div>
-                <div className="text-xs mt-2 font-medium text-[#7e22ce]">
-                  Successfully processed refunds
-                </div>
-              </div>
-
-              {/* Card 3: Net Captured */}
-              <div className="bg-[#e6f4f2]/60 border border-[#00685f]/30 rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
-                <div>
-                  <div className="text-[#00685f] text-xs font-bold uppercase tracking-wide mb-1">
-                    Net Captured
-                  </div>
-                  <div className="text-[#00685f] text-2xl font-extrabold tracking-tight">
-                    {formatCurrency(overallSummary.net_captured_amount, overallSummary.currency)}
-                  </div>
-                </div>
-                <div className="text-xs mt-2 font-medium text-[#00685f]">
-                  Gross captured minus refunds
-                </div>
-              </div>
-
-              {/* Card 4: Refund Required */}
-              <div
-                className={`rounded-xl p-4 border shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between ${
-                  overallSummary.refund_required_count > 0
-                    ? "bg-[#fff7ed] border-[#fed7aa]"
-                    : "bg-[#f9f9ff] border-[#bcc9c6]"
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide">
-                      Refund Required
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+                  {/* Card 1: Gross Captured */}
+                  <div className="bg-[#f9f9ff] border border-[#bcc9c6] rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
+                    <div>
+                      <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide mb-1">
+                        Gross Captured
+                      </div>
+                      <div
+                        className={`text-2xl font-bold tracking-tight ${
+                          isUnavailable ? "text-[#93000a]" : "text-[#141b2b]"
+                        }`}
+                      >
+                        {renderMetric((s) =>
+                          formatCurrency(s.gross_captured_amount, s.currency)
+                        )}
+                      </div>
                     </div>
-                    {overallSummary.refund_required_count > 0 && (
-                      <span className="bg-[#ffedd5] text-[#c2410c] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#fed7aa]">
-                        Action Needed
-                      </span>
-                    )}
+                    <div className="text-xs mt-2 font-medium text-[#6d7a77]">
+                      {isUnavailable
+                        ? "Summary unavailable"
+                        : `Eligible captured before refunds (${
+                            summary?.total_events?.toLocaleString("en-IN") ?? 0
+                          } events)`}
+                    </div>
                   </div>
+
+                  {/* Card 2: Total Refunded */}
+                  <div className="bg-[#f9f9ff] border border-[#bcc9c6] rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
+                    <div>
+                      <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide mb-1">
+                        Total Refunded
+                      </div>
+                      <div
+                        className={`text-2xl font-bold tracking-tight ${
+                          isUnavailable
+                            ? "text-[#93000a]"
+                            : parseFloat(summary?.total_refunded_amount || "0") > 0
+                            ? "text-[#7e22ce]"
+                            : "text-[#141b2b]"
+                        }`}
+                      >
+                        {renderMetric((s) =>
+                          formatCurrency(s.total_refunded_amount, s.currency)
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs mt-2 font-medium text-[#7e22ce]">
+                      {isUnavailable
+                        ? "Summary unavailable"
+                        : "Refunds against eligible payments"}
+                    </div>
+                  </div>
+
+                  {/* Card 3: Net Captured */}
+                  <div className="bg-[#e6f4f2]/60 border border-[#00685f]/30 rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between">
+                    <div>
+                      <div className="text-[#00685f] text-xs font-bold uppercase tracking-wide mb-1">
+                        Net Captured
+                      </div>
+                      <div
+                        className={`text-2xl font-extrabold tracking-tight ${
+                          isUnavailable ? "text-[#93000a]" : "text-[#00685f]"
+                        }`}
+                      >
+                        {renderMetric((s) =>
+                          formatCurrency(s.net_captured_amount, s.currency)
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs mt-2 font-medium text-[#00685f]">
+                      {isUnavailable
+                        ? "Summary unavailable"
+                        : "Eligible gross minus refunds"}
+                    </div>
+                  </div>
+
+                  {/* Card 4: Refund Required */}
                   <div
-                    className={`text-2xl font-bold tracking-tight ${
-                      overallSummary.refund_required_count > 0 ? "text-[#c2410c]" : "text-[#141b2b]"
+                    className={`rounded-xl p-4 border shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between ${
+                      (summary?.refund_required_count ?? 0) > 0
+                        ? "bg-[#fff7ed] border-[#fed7aa]"
+                        : "bg-[#f9f9ff] border-[#bcc9c6]"
                     }`}
                   >
-                    {overallSummary.refund_required_count?.toLocaleString("en-IN") ?? 0}
-                  </div>
-                </div>
-                <div className="text-xs mt-2 font-medium text-[#6d7a77]">
-                  Payments awaiting refund
-                </div>
-              </div>
-
-              {/* Card 5: Unallocated Captured */}
-              <div
-                className={`rounded-xl p-4 border shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between ${
-                  overallSummary.unallocated_captured_count > 0
-                    ? "bg-[#fffbeb] border-[#fde68a]"
-                    : "bg-[#f9f9ff] border-[#bcc9c6]"
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide">
-                      Unallocated Captured
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide">
+                          Refund Required
+                        </div>
+                        {(summary?.refund_required_count ?? 0) > 0 && (
+                          <span className="bg-[#ffedd5] text-[#c2410c] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#fed7aa]">
+                            Action Needed
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-2xl font-bold tracking-tight ${
+                          isUnavailable
+                            ? "text-[#93000a]"
+                            : (summary?.refund_required_count ?? 0) > 0
+                            ? "text-[#c2410c]"
+                            : "text-[#141b2b]"
+                        }`}
+                      >
+                        {renderMetric(
+                          (s) => s.refund_required_count?.toLocaleString("en-IN") ?? 0
+                        )}
+                      </div>
                     </div>
-                    {overallSummary.unallocated_captured_count > 0 && (
-                      <span className="bg-[#fef3c7] text-[#b45309] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#fde68a]">
-                        Unreconciled
-                      </span>
-                    )}
+                    <div className="text-xs mt-2 font-medium text-[#6d7a77]">
+                      {isUnavailable ? (
+                        "Summary unavailable"
+                      ) : parseFloat(summary?.exceptional_captured_amount || "0") >
+                        0 ? (
+                        <span>
+                          Escrow:{" "}
+                          {formatCurrency(
+                            summary.exceptional_captured_amount,
+                            summary.currency
+                          )}{" "}
+                          · Refunded:{" "}
+                          {formatCurrency(
+                            summary.exceptional_refunded_amount,
+                            summary.currency
+                          )}
+                        </span>
+                      ) : (
+                        "Payments awaiting refund"
+                      )}
+                    </div>
                   </div>
+
+                  {/* Card 5: Unallocated Captured */}
                   <div
-                    className={`text-2xl font-bold tracking-tight ${
-                      overallSummary.unallocated_captured_count > 0
-                        ? "text-[#b45309]"
-                        : "text-[#141b2b]"
+                    className={`rounded-xl p-4 border shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col justify-between ${
+                      (summary?.unallocated_captured_count ?? 0) > 0
+                        ? "bg-[#fffbeb] border-[#fde68a]"
+                        : "bg-[#f9f9ff] border-[#bcc9c6]"
                     }`}
                   >
-                    {overallSummary.unallocated_captured_count?.toLocaleString("en-IN") ?? 0}
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <div className="text-[#3d4947] text-xs font-medium uppercase tracking-wide">
+                          Unallocated Captured
+                        </div>
+                        {(summary?.unallocated_captured_count ?? 0) > 0 && (
+                          <span className="bg-[#fef3c7] text-[#b45309] text-[10px] font-bold px-1.5 py-0.5 rounded-full border border-[#fde68a]">
+                            Unreconciled
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-2xl font-bold tracking-tight ${
+                          isUnavailable
+                            ? "text-[#93000a]"
+                            : (summary?.unallocated_captured_count ?? 0) > 0
+                            ? "text-[#b45309]"
+                            : "text-[#141b2b]"
+                        }`}
+                      >
+                        {renderMetric(
+                          (s) =>
+                            s.unallocated_captured_count?.toLocaleString("en-IN") ??
+                            0
+                        )}
+                      </div>
+                    </div>
+                    <div className="text-xs mt-2 font-medium text-[#6d7a77]">
+                      {isUnavailable
+                        ? "Summary unavailable"
+                        : "Captured without active booking"}
+                    </div>
                   </div>
                 </div>
-                <div className="text-xs mt-2 font-medium text-[#6d7a77]">
-                  Captured without active booking
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Filter Bar: By Event */}
             <div className="bg-white border border-[#bcc9c6] rounded-xl p-4 shadow-[0px_1px_1.5px_rgba(0,0,0,0.1)] space-y-3">
@@ -813,11 +886,23 @@ export default function AdminPaymentsPage() {
                             {/* Refund Required */}
                             <td className="px-4 py-3 text-center">
                               {hasRefundReq ? (
-                                <span className="bg-[#ffedd5] text-[#c2410c] border border-[#fed7aa] px-2 py-0.5 rounded-full font-bold text-[11px]">
+                                <span
+                                  className="bg-[#ffedd5] text-[#c2410c] border border-[#fed7aa] px-2 py-0.5 rounded-full font-bold text-[11px]"
+                                  title={
+                                    parseFloat(item.exceptional_captured_amount || "0") > 0
+                                      ? `Escrow captured: ${formatCurrency(item.exceptional_captured_amount, item.currency)} · Refunded: ${formatCurrency(item.exceptional_refunded_amount, item.currency)}`
+                                      : undefined
+                                  }
+                                >
                                   {Number(item.refund_required_count).toLocaleString("en-IN")}
                                 </span>
                               ) : (
                                 <span className="text-[#6d7a77]">0</span>
+                              )}
+                              {parseFloat(item.exceptional_captured_amount || "0") > 0 && (
+                                <div className="text-[10px] text-[#9a3412] mt-0.5 whitespace-nowrap">
+                                  Escrow: {formatCurrency(item.exceptional_captured_amount, item.currency)}
+                                </div>
                               )}
                             </td>
 

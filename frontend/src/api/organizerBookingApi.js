@@ -1,4 +1,5 @@
 import apiClient from "./client.js";
+import { extractFilenameFromDisposition } from "../utils/attendeeNavigation";
 
 /**
  * Normalizes query parameters for organizer booking endpoints.
@@ -189,4 +190,58 @@ export const getOrganizerAttendeeStats = async (options = {}) => {
   delete params.limit;
   const response = await apiClient.get("/organizers/attendees/stats", { params });
   return response.data;
+};
+
+/**
+ * Export all matching organizer attendee passes as a downloadable CSV file.
+ * Bypasses list pagination to stream every eligible record matching the active filters.
+ *
+ * @param {Object} [options={}]
+ * @returns {Promise<{ filename: string }>}
+ */
+export const exportOrganizerAttendeesCsv = async (options = {}) => {
+  const params = buildOrganizerAttendeeParams(options);
+  delete params.page;
+  delete params.limit;
+
+  const fallbackFilename = params.event_id
+    ? `attendees-event-${String(params.event_id).slice(0, 8)}.csv`
+    : "attendees.csv";
+
+  try {
+    const response = await apiClient.get("/organizers/attendees/export", {
+      params,
+      responseType: "blob",
+    });
+
+    const filename = extractFilenameFromDisposition(
+      response.headers?.["content-disposition"],
+      fallbackFilename
+    );
+
+    const blob = new Blob([response.data], { type: "text/csv;charset=utf-8" });
+    const downloadUrl = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = downloadUrl;
+    link.setAttribute("download", filename);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(downloadUrl);
+
+    return { filename };
+  } catch (err) {
+    if (err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text();
+        const parsed = JSON.parse(text);
+        if (parsed?.message || parsed?.error) {
+          err.message = parsed.message || parsed.error;
+        }
+      } catch {
+        // Retain default error message when error body is not JSON
+      }
+    }
+    throw err;
+  }
 };

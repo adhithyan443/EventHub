@@ -4,14 +4,16 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	"gorm.io/gorm"
 )
 
 type TransactionManager struct {
-	db     *gorm.DB
-	logger *slog.Logger
+	db          *gorm.DB
+	logger      *slog.Logger
+	appLocation *time.Location
 }
 
 type transactionRepositories struct {
@@ -65,9 +67,18 @@ func NewTransactionManager(
 	db *gorm.DB,
 	logger *slog.Logger,
 ) *TransactionManager {
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &TransactionManager{
-		db:     db,
-		logger: logger,
+		db:          db,
+		logger:      logger,
+		appLocation: defaultLoc,
+	}
+}
+
+// SetAppLocation configures the application timezone injected into transactional repositories.
+func (m *TransactionManager) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		m.appLocation = loc
 	}
 }
 
@@ -117,9 +128,10 @@ func (m *TransactionManager) WithinTransaction(
 				m.logger,
 			),
 
-			eventRepo: NewEventRepository(
+			eventRepo: NewEventRepositoryWithLocation(
 				txDB,
 				m.logger,
+				m.appLocation,
 			),
 
 			eventScheduleRepo: NewEventScheduleRepository(

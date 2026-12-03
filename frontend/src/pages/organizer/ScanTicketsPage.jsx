@@ -14,6 +14,11 @@ import ScanResultOverlay from "../../components/organizer/scanner/ScanResultOver
 import ManualCodeModal from "../../components/organizer/scanner/ManualCodeModal";
 import CameraPermissionCard from "../../components/organizer/scanner/CameraPermissionCard";
 import RecentScansList from "../../components/organizer/scanner/RecentScansList";
+import {
+  getEffectiveEventStatus,
+  canScanEventTickets,
+  getScanDisabledReason,
+} from "../../utils/eventLifecycle";
 import notify from "../../utils/toast";
 
 export default function ScanTicketsPage() {
@@ -259,6 +264,11 @@ export default function ScanTicketsPage() {
         return false;
       }
 
+      if (!canScanEventTickets(eventDetails)) {
+        notify.error(getScanDisabledReason(eventDetails));
+        return false;
+      }
+
       const trimmedPayload = payload?.trim();
       if (!trimmedPayload) return false;
 
@@ -387,7 +397,7 @@ export default function ScanTicketsPage() {
       return true;
     }
 },
-[playFeedbackTone]
+[playFeedbackTone, eventDetails]
   );
 
 // Resume scanning for next attendee
@@ -473,8 +483,9 @@ const activeEventScans =
 
 const eventTitle =
   eventDetails?.title || eventDetails?.Title || "Event";
-const eventStatus =
-  eventDetails?.status || eventDetails?.Status || "";
+const eventStatus = getEffectiveEventStatus(eventDetails);
+const scanAllowed = canScanEventTickets(eventDetails);
+const scanDisabledReason = getScanDisabledReason(eventDetails);
 
 return (
   <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto flex flex-col gap-6">
@@ -529,7 +540,7 @@ return (
         <button
           type="button"
           onClick={() => setIsManualModalOpen(true)}
-          disabled={!selectedEventId || loadingEvent || Boolean(eventError)}
+          disabled={!selectedEventId || loadingEvent || Boolean(eventError) || !scanAllowed}
           className="px-3.5 py-2 rounded-xl border border-[#bcc9c6]/60 bg-white hover:bg-gray-50 text-[#141b2b] text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-xs"
         >
           <svg className="size-4 text-[#00685f]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -589,18 +600,23 @@ return (
             {eventsList.map((ev) => {
               const id = ev.id || ev.ID;
               const title = ev.title || ev.Title || "Untitled Event";
-              const status = ev.status || ev.Status || "";
+              const status = getEffectiveEventStatus(ev);
+              const eligible = canScanEventTickets(ev);
               const isCurrent = id === selectedEventId;
 
               return (
                 <button
                   key={id}
                   type="button"
+                  disabled={!eligible}
                   onClick={() => handleSelectEvent(id)}
-                  className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between gap-2 ${isCurrent
-                      ? "border-[#00685f] bg-[#00685f]/5 ring-1 ring-[#00685f]"
-                      : "border-[#bcc9c6]/50 bg-[#f9f9ff] hover:bg-white hover:border-[#00685f]/60 shadow-2xs"
-                    }`}
+                  className={`p-3.5 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 ${
+                    !eligible
+                      ? "border-[#bcc9c6]/40 bg-gray-50 opacity-70 cursor-not-allowed"
+                      : isCurrent
+                        ? "border-[#00685f] bg-[#00685f]/5 ring-1 ring-[#00685f] cursor-pointer"
+                        : "border-[#bcc9c6]/50 bg-[#f9f9ff] hover:bg-white hover:border-[#00685f]/60 shadow-2xs cursor-pointer"
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <span className="font-bold text-xs text-[#141b2b] line-clamp-2">
@@ -608,17 +624,28 @@ return (
                     </span>
                     {status && (
                       <span
-                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0 ${status === "PUBLISHED"
+                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider shrink-0 ${
+                          status === "ONGOING" || status === "PUBLISHED"
                             ? "bg-[#00685f]/10 text-[#00685f]"
-                            : "bg-gray-200 text-gray-700"
-                          }`}
+                            : status === "UPCOMING"
+                              ? "bg-indigo-100 text-indigo-800"
+                              : status === "COMPLETED"
+                                ? "bg-blue-100 text-blue-800"
+                                : status === "CANCELLED"
+                                  ? "bg-red-100 text-red-700"
+                                  : "bg-gray-200 text-gray-700"
+                        }`}
                       >
                         {status}
                       </span>
                     )}
                   </div>
-                  <span className="text-[11px] font-semibold text-[#00685f]">
-                    {isCurrent ? "Active Scanner Event ✓" : "Select Event →"}
+                  <span className={`text-[11px] font-semibold ${eligible ? "text-[#00685f]" : "text-[#565e74]"}`}>
+                    {!eligible
+                      ? "Scanning Disabled"
+                      : isCurrent
+                        ? "Active Scanner Event ✓"
+                        : "Select Event →"}
                   </span>
                 </button>
               );
@@ -688,12 +715,17 @@ return (
                 </span>
                 {eventStatus && (
                   <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${eventStatus === "PUBLISHED"
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
+                      eventStatus === "ONGOING" || eventStatus === "PUBLISHED"
                         ? "bg-[#00685f]/10 text-[#00685f]"
-                        : eventStatus === "COMPLETED"
-                          ? "bg-blue-100 text-blue-800"
-                          : "bg-amber-100 text-amber-800"
-                      }`}
+                        : eventStatus === "UPCOMING"
+                          ? "bg-indigo-100 text-indigo-800"
+                          : eventStatus === "COMPLETED"
+                            ? "bg-blue-100 text-blue-800"
+                            : eventStatus === "CANCELLED"
+                              ? "bg-red-100 text-red-700"
+                              : "bg-amber-100 text-amber-800"
+                    }`}
                   >
                     {eventStatus}
                   </span>
@@ -723,6 +755,38 @@ return (
         </div>
 
         {/* Main Scanner Section */}
+        {!scanAllowed ? (
+          <div className="bg-amber-50 border border-amber-200 rounded-2xl p-6 sm:p-8 flex flex-col items-center text-center gap-4 shadow-xs">
+            <div className="size-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center">
+              <svg className="size-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M5.07 19h13.86c1.54 0 2.5-1.67 1.73-3L13.73 4c-.77-1.33-2.69-1.33-3.46 0L3.34 16c-.77 1.33.19 3 1.73 3z" />
+              </svg>
+            </div>
+            <div className="space-y-1 max-w-md">
+              <h3 className="text-base font-bold text-[#141b2b]">
+                Ticket Scanning Unavailable ({eventStatus || "UNAVAILABLE"})
+              </h3>
+              <p className="text-xs sm:text-sm text-[#565e74]">
+                {scanDisabledReason}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <Link
+                to={getEventDetailsRoute(selectedEventId)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-[#141b2b] bg-white border border-[#bcc9c6] hover:bg-gray-50 transition-colors"
+              >
+                Back to Event Details
+              </Link>
+              <button
+                type="button"
+                onClick={() => setIsChangingEvent(true)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#00685f] hover:bg-[#005550] transition-colors cursor-pointer"
+              >
+                Choose Another Event
+              </button>
+            </div>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Column: Camera Viewport & Result Card */}
           <div className="lg:col-span-7 flex flex-col items-center">
@@ -778,6 +842,7 @@ return (
             </div>
           </div>
         </div>
+        )}
       </>
     )}
 

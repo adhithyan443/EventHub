@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	"github.com/adhithyan443/EventHub/backend/internal/service/storage"
@@ -42,6 +43,8 @@ type EventUsecase struct {
 	storageService      *storage.S3Service
 	logger              *slog.Logger
 	cancellationUsecase *EventCancellationUsecase
+	appLocation         *time.Location
+	nowFunc             func() time.Time
 }
 
 func NewEventUsecase(
@@ -52,13 +55,58 @@ func NewEventUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 
 	return &EventUsecase{
 		transactionManager:  transactionManager,
 		storageService:      storageService,
 		logger:              logger,
 		cancellationUsecase: NewEventCancellationUsecase(transactionManager, nil, logger),
+		appLocation:         defaultLoc,
 	}
+}
+
+func (u *EventUsecase) SetAppLocation(loc *time.Location) {
+	if loc == nil {
+		return
+	}
+	u.appLocation = loc
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetAppLocation(loc)
+	}
+}
+
+func (u *EventUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+	if u.cancellationUsecase != nil {
+		u.cancellationUsecase.SetNowFunc(fn)
+	}
+}
+
+func (u *EventUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *EventUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc()
+	}
+	return time.Now()
+}
+
+func (u *EventUsecase) getCancellationUsecase() *EventCancellationUsecase {
+	if u.cancellationUsecase == nil {
+		u.cancellationUsecase = NewEventCancellationUsecase(u.transactionManager, nil, u.logger)
+		u.cancellationUsecase.SetAppLocation(u.appLoc())
+		if u.nowFunc != nil {
+			u.cancellationUsecase.SetNowFunc(u.nowFunc)
+		}
+	}
+	return u.cancellationUsecase
 }
 
 func (u *EventUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -85,10 +133,7 @@ func (u *EventUsecase) CancelEvent(
 	eventID uuid.UUID,
 	reason string,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.transactionManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.CancelEventByOrganizer(ctx, userID, eventID, reason)
+	return u.getCancellationUsecase().CancelEventByOrganizer(ctx, userID, eventID, reason)
 }
 
 func (u *EventUsecase) GetCancellationStatus(
@@ -96,10 +141,7 @@ func (u *EventUsecase) GetCancellationStatus(
 	userID uuid.UUID,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationSummary, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.transactionManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetEventCancellationStatusForOrganizer(ctx, userID, eventID)
+	return u.getCancellationUsecase().GetEventCancellationStatusForOrganizer(ctx, userID, eventID)
 }
 
 func (u *EventUsecase) GetCancellationPreview(
@@ -107,10 +149,7 @@ func (u *EventUsecase) GetCancellationPreview(
 	userID uuid.UUID,
 	eventID uuid.UUID,
 ) (*domain.EventCancellationPreview, error) {
-	if u.cancellationUsecase == nil {
-		u.cancellationUsecase = NewEventCancellationUsecase(u.transactionManager, nil, u.logger)
-	}
-	return u.cancellationUsecase.GetCancellationPreviewForOrganizer(ctx, userID, eventID)
+	return u.getCancellationUsecase().GetCancellationPreviewForOrganizer(ctx, userID, eventID)
 }
 
 type EventContactInput struct {
@@ -1507,6 +1546,7 @@ type EventDetailsEvent struct {
 	Rules               string
 	AttendeeInformation string
 	Status              string
+	LifecycleStatus     string
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
 }
@@ -1608,11 +1648,16 @@ type EventDetailsSeat struct {
 }
 
 type EventDetailsStatistics struct {
-	TicketsSold    int
-	TicketCapacity int
-	PercentageSold int
-	Revenue        decimal.Decimal
-	IsMock         bool
+	TicketsSold               int
+	TicketCapacity            int
+	PercentageSold            int
+	Revenue                   decimal.Decimal
+	GrossCapturedRevenue      decimal.Decimal
+	TotalRefundedAmount       decimal.Decimal
+	NetCapturedRevenue        decimal.Decimal
+	ExceptionalCapturedAmount decimal.Decimal
+	ExceptionalRefundedAmount decimal.Decimal
+	IsMock                    bool
 }
 
 func (u *EventUsecase) GetMyEvents(
@@ -1702,6 +1747,13 @@ func (u *EventUsecase) GetMyEvents(
 	}
 
 	for _, event := range events {
+		if strings.EqualFold(event.Status, domain.EventStatusPublished) && event.LifecycleStatus == "" {
+			u.logger.WarnContext(ctx, "organizer_event_invalid_schedule_lifecycle",
+				"user_id", userID,
+				"organizer_id", organizer.ID,
+				"event_id", event.ID,
+			)
+		}
 		if strings.TrimSpace(event.BannerURL) == "" {
 			continue
 		}
@@ -1773,12 +1825,6 @@ func (u *EventUsecase) GetEventDetails(
 					return ErrUnauthorizedOrganizer
 				}
 
-				u.logger.Error(
-					"event_details_organizer_lookup_failed",
-					"user_id", userID,
-					"error", err,
-				)
-
 				return err
 			}
 
@@ -1795,17 +1841,6 @@ func (u *EventUsecase) GetEventDetails(
 
 			event, err := tx.EventRepository().FindByID(eventID)
 			if err != nil {
-				if errors.Is(err, domain.ErrEventNotFound) {
-					return domain.ErrEventNotFound
-				}
-
-				u.logger.Error(
-					"event_details_lookup_failed",
-					"user_id", userID,
-					"event_id", eventID,
-					"error", err,
-				)
-
 				return err
 			}
 
@@ -1843,7 +1878,11 @@ func (u *EventUsecase) GetEventDetails(
 
 			contact, err := tx.EventContactRepository().FindByEventID(eventID)
 			if err != nil {
-				return err
+				if errors.Is(err, domain.ErrEventNotFound) {
+					contact = nil
+				} else {
+					return err
+				}
 			}
 
 			var venue *domain.Venue
@@ -1883,6 +1922,15 @@ func (u *EventUsecase) GetEventDetails(
 				}
 			}
 
+			lifecycleStatus, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, u.now(), u.appLoc())
+			if lcErr != nil {
+				u.logger.WarnContext(ctx, "event_details_lifecycle_resolution_failed",
+					"event_id", eventID,
+					"status", event.Status,
+					"error", lcErr,
+				)
+			}
+
 			output.Event = &EventDetailsEvent{
 				ID:                  event.ID,
 				OrganizerID:         event.OrganizerID,
@@ -1902,6 +1950,7 @@ func (u *EventUsecase) GetEventDetails(
 				Rules:               event.Rules,
 				AttendeeInformation: event.AttendeeInformation,
 				Status:              event.Status,
+				LifecycleStatus:     lifecycleStatus,
 				CreatedAt:           event.CreatedAt,
 				UpdatedAt:           event.UpdatedAt,
 			}
@@ -1948,16 +1997,17 @@ func (u *EventUsecase) GetEventDetails(
 				RefundPercentage:          cancellation.RefundPercentage,
 			}
 
-			output.Contact = &EventDetailsContact{
-				ID:      contact.ID,
-				EventID: contact.EventID,
-				Name:    contact.Name,
-				Phone:   contact.Phone,
-				Email:   contact.Email,
+			if contact != nil {
+				output.Contact = &EventDetailsContact{
+					ID:      contact.ID,
+					EventID: contact.EventID,
+					Name:    contact.Name,
+					Phone:   contact.Phone,
+					Email:   contact.Email,
+				}
 			}
 
 			var totalCapacity int
-			var totalSold int
 
 			if setting.SeatLayoutType == SeatLayoutTypeSeated {
 				if seatLayout != nil {
@@ -1992,13 +2042,20 @@ func (u *EventUsecase) GetEventDetails(
 						)
 
 						totalCapacity += stat.TotalCapacity
-						totalSold += stat.SoldQuantity
 					}
 				} else {
 					output.TicketTypes = []EventDetailsTicketType{}
 				}
 			} else {
 				ticketTypes, err := tx.TicketTypeRepository().FindByEventID(
+					ctx,
+					eventID,
+				)
+				if err != nil {
+					return err
+				}
+
+				confirmedTierSold, err := tx.BookingRepository().GetConfirmedSoldByTicketTypeByEventID(
 					ctx,
 					eventID,
 				)
@@ -2013,11 +2070,7 @@ func (u *EventUsecase) GetEventDetails(
 				)
 
 				for _, ticketType := range ticketTypes {
-					sold := ticketType.TotalQuantity - ticketType.AvailableQuantity
-
-					if sold < 0 {
-						sold = 0
-					}
+					sold := confirmedTierSold[ticketType.ID]
 
 					status := "AVAILABLE"
 
@@ -2043,10 +2096,18 @@ func (u *EventUsecase) GetEventDetails(
 					)
 
 					totalCapacity += ticketType.TotalQuantity
-					totalSold += sold
 				}
 			}
 
+			bookingStats, err := tx.BookingRepository().GetBookingStatsByEventID(
+				ctx,
+				eventID,
+			)
+			if err != nil {
+				return err
+			}
+
+			totalSold := int(bookingStats.TicketsSold)
 			percentageSold := 0
 
 			if totalCapacity > 0 {
@@ -2059,16 +2120,17 @@ func (u *EventUsecase) GetEventDetails(
 				)
 			}
 
-			// Booking/payment functionality is not implemented yet.
-			// Revenue is intentionally mocked until the payment module exists.
-			mockRevenue := decimal.NewFromInt(15000)
-
 			output.Statistics = EventDetailsStatistics{
-				TicketsSold:    totalSold,
-				TicketCapacity: totalCapacity,
-				PercentageSold: percentageSold,
-				Revenue:        mockRevenue,
-				IsMock:         true,
+				TicketsSold:               totalSold,
+				TicketCapacity:            totalCapacity,
+				PercentageSold:            percentageSold,
+				Revenue:                   bookingStats.GrossCapturedRevenue,
+				GrossCapturedRevenue:      bookingStats.GrossCapturedRevenue,
+				TotalRefundedAmount:       bookingStats.TotalRefundedAmount,
+				NetCapturedRevenue:        bookingStats.NetCapturedRevenue,
+				ExceptionalCapturedAmount: bookingStats.ExceptionalCapturedAmount,
+				ExceptionalRefundedAmount: bookingStats.ExceptionalRefundedAmount,
+				IsMock:                    false,
 			}
 
 			if setting.SeatLayoutType == SeatLayoutTypeSeated && seatLayout != nil {
@@ -2152,12 +2214,14 @@ func (u *EventUsecase) GetEventDetails(
 	)
 
 	if err != nil {
-		u.logger.Error(
-			"event_details_fetch_failed",
-			"user_id", userID,
-			"event_id", eventID,
-			"error", err,
-		)
+		if !errors.Is(err, ErrUnauthorizedOrganizer) && !errors.Is(err, domain.ErrEventNotFound) {
+			u.logger.Error(
+				"event_details_fetch_failed",
+				"user_id", userID,
+				"event_id", eventID,
+				"error", err,
+			)
+		}
 
 		return nil, err
 	}
@@ -2168,6 +2232,10 @@ func (u *EventUsecase) GetEventDetails(
 		"event_id", eventID,
 		"ticket_type_count", len(output.TicketTypes),
 		"tickets_sold", output.Statistics.TicketsSold,
+		"gross_captured_revenue", output.Statistics.GrossCapturedRevenue.String(),
+		"total_refunded_amount", output.Statistics.TotalRefundedAmount.String(),
+		"net_captured_revenue", output.Statistics.NetCapturedRevenue.String(),
+		"has_contact", output.Contact != nil,
 	)
 
 	return &output, nil
@@ -2381,6 +2449,27 @@ func bannerExtension(contentType string) string {
 	}
 }
 
+const maxEventRulesLength = 1000
+
+func validateEventRules(rules string) error {
+	trimmed := strings.TrimSpace(rules)
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%w: invalid event rules", ErrInvalidEventInput)
+	}
+	if utf8.RuneCountInString(trimmed) > maxEventRulesLength {
+		return fmt.Errorf("%w: event rules cannot exceed %d characters", ErrInvalidEventInput, maxEventRulesLength)
+	}
+	return nil
+}
+
+func validateAttendeeInformation(attendeeInfo string) error {
+	trimmed := strings.TrimSpace(attendeeInfo)
+	if !utf8.ValidString(trimmed) || strings.ContainsRune(trimmed, '\x00') {
+		return fmt.Errorf("%w: invalid attendee information", ErrInvalidEventInput)
+	}
+	return nil
+}
+
 func validateCreateEventInput(input CreateEventInput) error {
 	if input.UserID == uuid.Nil {
 		return ErrInvalidEventInput
@@ -2412,6 +2501,14 @@ func validateCreateEventInput(input CreateEventInput) error {
 
 	if input.AgeRestriction < 0 {
 		return ErrInvalidEventInput
+	}
+
+	if err := validateEventRules(input.Rules); err != nil {
+		return err
+	}
+
+	if err := validateAttendeeInformation(input.AttendeeInformation); err != nil {
+		return err
 	}
 
 	if err := validateEventType(input); err != nil {
@@ -2737,6 +2834,14 @@ func validateUpdateEventInput(input UpdateEventInput) error {
 		return ErrInvalidEventInput
 	}
 
+	if err := validateEventRules(input.Rules); err != nil {
+		return err
+	}
+
+	if err := validateAttendeeInformation(input.AttendeeInformation); err != nil {
+		return err
+	}
+
 	if err := validateUpdateEventType(input); err != nil {
 		return ErrInvalidEventInput
 	}
@@ -2914,6 +3019,8 @@ func (u *EventUsecase) PublishEvent(
 		"event_id", eventID,
 	)
 
+	loggedFailure := false
+
 	err := u.transactionManager.WithinTransaction(
 
 		func(tx domain.TransactionRepositories) error {
@@ -2925,6 +3032,7 @@ func (u *EventUsecase) PublishEvent(
 
 				if errors.Is(err, domain.ErrOrganizerNotFound) {
 
+					loggedFailure = true
 					u.logger.Warn(
 						"event_publish_organizer_not_found",
 						"user_id", userID,
@@ -2933,6 +3041,7 @@ func (u *EventUsecase) PublishEvent(
 					return ErrUnauthorizedOrganizer
 				}
 
+				loggedFailure = true
 				u.logger.Error(
 					"event_publish_organizer_lookup_failed",
 					"user_id", userID,
@@ -2944,6 +3053,7 @@ func (u *EventUsecase) PublishEvent(
 			}
 
 			if organizer.Status != "ACTIVE" {
+				loggedFailure = true
 				u.logger.Warn(
 					"event_publish_organizer_inactive",
 					"user_id", userID,
@@ -2963,6 +3073,7 @@ func (u *EventUsecase) PublishEvent(
 
 			// 3. Ownership check.
 			if event.OrganizerID != organizer.ID {
+				loggedFailure = true
 				u.logger.Warn(
 					"event_publish_ownership_denied",
 					"user_id", userID,
@@ -2976,6 +3087,7 @@ func (u *EventUsecase) PublishEvent(
 
 			// 4. Only drafts can be published.
 			if event.Status != domain.EventStatusDraft {
+				loggedFailure = true
 				u.logger.Warn(
 					"event_publish_status_denied",
 					"user_id", userID,
@@ -3048,6 +3160,26 @@ func (u *EventUsecase) PublishEvent(
 				}
 			}
 
+			concluded, lcErr := domain.IsEventConcluded(schedule, u.now(), u.appLoc())
+			if lcErr != nil {
+				loggedFailure = true
+				u.logger.WarnContext(ctx, "event_publish_schedule_invalid",
+					"user_id", userID,
+					"event_id", eventID,
+					"error", lcErr,
+				)
+				return fmt.Errorf("%w: %v", ErrEventNotPublishable, lcErr)
+			}
+			if concluded {
+				loggedFailure = true
+				u.logger.WarnContext(ctx, "event_publish_past_schedule_rejected",
+					"user_id", userID,
+					"event_id", eventID,
+					"event_date", schedule.EventDate.Format("2006-01-02"),
+				)
+				return fmt.Errorf("%w: event schedule has already concluded", ErrEventNotPublishable)
+			}
+
 			// 9. Settings are mandatory.
 			setting, err := tx.EventSettingRepository().FindByEventID(eventID)
 			if err != nil {
@@ -3076,6 +3208,7 @@ func (u *EventUsecase) PublishEvent(
 				setting.SalesEndDate,
 				schedule.EventDate,
 			); err != nil {
+				loggedFailure = true
 				u.logger.Warn(
 					"event_publish_sales_window_invalid",
 					"user_id", userID,
@@ -3126,6 +3259,7 @@ func (u *EventUsecase) PublishEvent(
 				cancellation.RefundPolicy,
 				cancellation.RefundPercentage,
 			); err != nil {
+				loggedFailure = true
 				u.logger.Warn(
 					"event_publish_cancellation_invalid",
 					"user_id", userID,
@@ -3133,7 +3267,7 @@ func (u *EventUsecase) PublishEvent(
 					"error", err,
 				)
 
-				return ErrEventNotPublishable
+				return fmt.Errorf("%w: invalid cancellation settings", ErrEventNotPublishable)
 			}
 
 			// 13. Ticket / seat inventory.
@@ -3202,6 +3336,7 @@ func (u *EventUsecase) PublishEvent(
 			event.UpdatedAt = now
 
 			if err := tx.EventRepository().Update(event); err != nil {
+				loggedFailure = true
 				u.logger.Error(
 					"event_publish_update_failed",
 					"user_id", userID,
@@ -3225,12 +3360,14 @@ func (u *EventUsecase) PublishEvent(
 	)
 
 	if err != nil {
-		u.logger.Warn(
-			"event_publish_failed",
-			"user_id", userID,
-			"event_id", eventID,
-			"error", err,
-		)
+		if !loggedFailure {
+			u.logger.Warn(
+				"event_publish_failed",
+				"user_id", userID,
+				"event_id", eventID,
+				"error", err,
+			)
+		}
 
 		return err
 	}
@@ -3290,6 +3427,13 @@ func (u *EventUsecase) DiscoverEvents(
 	}
 
 	for _, event := range events {
+		if strings.EqualFold(event.Status, domain.EventStatusPublished) && event.LifecycleStatus == "" {
+			if u.logger != nil {
+				u.logger.WarnContext(ctx, "public_event_invalid_schedule_lifecycle",
+					"event_id", event.ID,
+				)
+			}
+		}
 		if strings.TrimSpace(event.BannerURL) == "" {
 			continue
 		}
@@ -3514,6 +3658,20 @@ func (u *EventUsecase) GetPublicEventDetails(
 				minPrice = decimal.Zero
 			}
 
+			now := u.now()
+			loc := u.appLoc()
+			publicLifecycle, lcErr := domain.ResolveEventLifecycle(event.Status, schedule, now, loc)
+			if lcErr != nil {
+				if u.logger != nil {
+					u.logger.WarnContext(ctx, "public_event_invalid_schedule_rejected",
+						"event_id", eventID,
+						"error", lcErr,
+					)
+				}
+				return domain.ErrEventNotPublic
+			}
+			salesStatus := domain.ResolveEventSalesStatus(publicLifecycle, setting, now, loc)
+
 			output = domain.PublicEventDetails{
 				ID:                  event.ID,
 				Title:               event.Title,
@@ -3522,13 +3680,16 @@ func (u *EventUsecase) GetPublicEventDetails(
 				CategoryID:          event.CategoryID,
 				CategoryName:        category.Name,
 				EventType:           event.EventType,
-				OnlineURL:           event.OnlineURL,
+				// Never expose private streaming/meeting URLs publicly prior to booking confirmation.
+				OnlineURL:           "",
 				Language:            event.Language,
 				AgeRestriction:      event.AgeRestriction,
 				Highlights:          event.Highlights,
 				Rules:               event.Rules,
 				AttendeeInformation: event.AttendeeInformation,
 				Status:              event.Status,
+				LifecycleStatus:     publicLifecycle,
+				SalesStatus:         salesStatus,
 				Visibility:          event.Visibility,
 				CreatedAt:           event.CreatedAt,
 				Schedule: domain.PublicEventDetailsSchedule{

@@ -7,6 +7,11 @@ export default function StatusBadge({ status, className = "" }) {
       dot: "bg-[#00685f]",
       label: "PUBLISHED",
     },
+    UPCOMING: {
+      container: "bg-[#eef2ff] border-[#c7d2fe] text-[#3730a3]",
+      dot: "bg-[#4f46e5]",
+      label: "UPCOMING",
+    },
     DRAFT: {
       container: "bg-[#dce2f7] border-[#bcc9c6] text-[#3d4947]",
       dot: "bg-[#3d4947]",

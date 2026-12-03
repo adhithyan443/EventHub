@@ -9,6 +9,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	appErrors "github.com/adhithyan443/EventHub/backend/internal/errors"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -22,12 +23,9 @@ func NewAdminSettlementHandler(
 	settlementUsecase domain.SettlementUsecase,
 	logger *slog.Logger,
 ) *AdminSettlementHandler {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &AdminSettlementHandler{
 		settlementUsecase: settlementUsecase,
-		logger:            logger,
+		logger:            appLogger.WithContextRequestID(logger),
 	}
 }
 
@@ -72,9 +70,10 @@ func (h *AdminSettlementHandler) ListSettlements(ctx *gin.Context) {
 		}
 	}
 
-	result, err := h.settlementUsecase.ListAdminSettlements(ctx.Request.Context(), page, limit, status, organizerID)
+	reqCtx := contextWithRequestID(ctx)
+	result, err := h.settlementUsecase.ListAdminSettlements(reqCtx, page, limit, status, organizerID)
 	if err != nil {
-		h.logger.ErrorContext(ctx.Request.Context(), "admin_list_settlements_failed", slog.Any("error", err))
+		h.logger.ErrorContext(reqCtx, "admin_list_settlements_failed", slog.Any("error", err))
 		ctx.Error(appErrors.NewInternalError("failed to list settlements"))
 		return
 	}
@@ -94,13 +93,14 @@ func (h *AdminSettlementHandler) GetSettlement(ctx *gin.Context) {
 		return
 	}
 
-	settlement, err := h.settlementUsecase.GetAdminSettlement(ctx.Request.Context(), settlementID)
+	reqCtx := contextWithRequestID(ctx)
+	settlement, err := h.settlementUsecase.GetAdminSettlement(reqCtx, settlementID)
 	if err != nil {
 		if errors.Is(err, domain.ErrSettlementNotFound) {
 			ctx.Error(appErrors.NewNotFoundError("settlement not found"))
 			return
 		}
-		h.logger.ErrorContext(ctx.Request.Context(), "admin_get_settlement_failed", slog.Any("error", err))
+		h.logger.ErrorContext(reqCtx, "admin_get_settlement_failed", slog.Any("error", err))
 		ctx.Error(appErrors.NewInternalError("failed to get settlement details"))
 		return
 	}
@@ -126,13 +126,19 @@ func (h *AdminSettlementHandler) ApproveSettlement(ctx *gin.Context) {
 		return
 	}
 
-	settlement, err := h.settlementUsecase.ApproveSettlement(ctx.Request.Context(), adminUserID, settlementID)
+	reqCtx := contextWithRequestID(ctx)
+	settlement, err := h.settlementUsecase.ApproveSettlement(reqCtx, adminUserID, settlementID)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrSettlementNotFound):
 			ctx.Error(appErrors.NewNotFoundError("settlement not found"))
 		case errors.Is(err, domain.ErrInvalidSettlementStatusTransition):
 			ctx.Error(appErrors.NewConflictError("settlement is not in a state that can be approved"))
+		case errors.Is(err, domain.ErrInsufficientAvailableBalance),
+			errors.Is(err, domain.ErrEventNotEligibleForSettlement):
+			ctx.Error(appErrors.NewConflictError(err.Error()))
+		case errors.Is(err, domain.ErrOrganizerNotEligibleForSettlement):
+			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		case errors.Is(err, domain.ErrPayoutFailed):
 			ctx.JSON(http.StatusBadGateway, gin.H{
 				"success": false,
@@ -140,7 +146,7 @@ func (h *AdminSettlementHandler) ApproveSettlement(ctx *gin.Context) {
 				"data":    settlement,
 			})
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "admin_approve_settlement_failed", slog.Any("error", err))
+			h.logger.ErrorContext(reqCtx, "admin_approve_settlement_failed", slog.Any("error", err))
 			ctx.Error(appErrors.NewInternalError("failed to approve settlement"))
 		}
 		return
@@ -188,12 +194,13 @@ func (h *AdminSettlementHandler) RejectSettlement(ctx *gin.Context) {
 		return
 	}
 
-	h.logger.InfoContext(ctx.Request.Context(), "admin_rejecting_settlement",
+	reqCtx := contextWithRequestID(ctx)
+	h.logger.InfoContext(reqCtx, "admin_rejecting_settlement",
 		slog.String("settlement_id", settlementID.String()),
 		slog.String("admin_user_id", adminUserID.String()),
 	)
 
-	settlement, err := h.settlementUsecase.RejectSettlement(ctx.Request.Context(), adminUserID, settlementID, cleanReason)
+	settlement, err := h.settlementUsecase.RejectSettlement(reqCtx, adminUserID, settlementID, cleanReason)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrSettlementNotFound):
@@ -203,7 +210,7 @@ func (h *AdminSettlementHandler) RejectSettlement(ctx *gin.Context) {
 		case errors.Is(err, domain.ErrRejectionReasonRequired):
 			ctx.Error(appErrors.NewValidationError(err.Error()))
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "admin_reject_settlement_failed", slog.Any("error", err))
+			h.logger.ErrorContext(reqCtx, "admin_reject_settlement_failed", slog.Any("error", err))
 			ctx.Error(appErrors.NewInternalError("failed to reject settlement"))
 		}
 		return
@@ -230,13 +237,19 @@ func (h *AdminSettlementHandler) RetrySettlement(ctx *gin.Context) {
 		return
 	}
 
-	settlement, err := h.settlementUsecase.RetrySettlement(ctx.Request.Context(), adminUserID, settlementID)
+	reqCtx := contextWithRequestID(ctx)
+	settlement, err := h.settlementUsecase.RetrySettlement(reqCtx, adminUserID, settlementID)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrSettlementNotFound):
 			ctx.Error(appErrors.NewNotFoundError("settlement not found"))
 		case errors.Is(err, domain.ErrInvalidSettlementStatusTransition):
 			ctx.Error(appErrors.NewConflictError("settlement is not in FAILED state and cannot be retried"))
+		case errors.Is(err, domain.ErrInsufficientAvailableBalance),
+			errors.Is(err, domain.ErrEventNotEligibleForSettlement):
+			ctx.Error(appErrors.NewConflictError(err.Error()))
+		case errors.Is(err, domain.ErrOrganizerNotEligibleForSettlement):
+			ctx.Error(appErrors.NewForbiddenError(err.Error()))
 		case errors.Is(err, domain.ErrPayoutFailed):
 			ctx.JSON(http.StatusBadGateway, gin.H{
 				"success": false,
@@ -244,7 +257,7 @@ func (h *AdminSettlementHandler) RetrySettlement(ctx *gin.Context) {
 				"data":    settlement,
 			})
 		default:
-			h.logger.ErrorContext(ctx.Request.Context(), "admin_retry_settlement_failed", slog.Any("error", err))
+			h.logger.ErrorContext(reqCtx, "admin_retry_settlement_failed", slog.Any("error", err))
 			ctx.Error(appErrors.NewInternalError("failed to retry settlement"))
 		}
 		return

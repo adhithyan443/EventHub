@@ -26,4 +26,5 @@ type OrganizerAddress struct {
 type OrganizerAddressRepository interface {
 	Create(address *OrganizerAddress) error
 	FindByOrganizerID(organizerID uuid.UUID) (*OrganizerAddress, error)
+	Update(address *OrganizerAddress) error
 }

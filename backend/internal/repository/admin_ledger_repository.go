@@ -385,23 +385,30 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 	}
 
 	// 1. Query Payments Gross Captured
-	grossQuery := r.db.WithContext(ctx).Table("payments").
-		Select("COALESCE(SUM(amount), 0)").
-		Where("status = 'SUCCESS' AND paid_at IS NOT NULL")
-	if fromUTC != nil {
-		grossQuery = grossQuery.Where("COALESCE(paid_at, created_at) >= ?", *fromUTC)
-	}
-	if toUTC != nil {
-		grossQuery = grossQuery.Where("COALESCE(paid_at, created_at) <= ?", *toUTC)
-	}
-	if filter.EventID != nil {
-		grossQuery = grossQuery.Where("event_id = ?", *filter.EventID)
+	grossQuery := r.db.WithContext(ctx).Table("payments AS p").
+		Select("COALESCE(SUM(p.amount), 0)").
+		Where("p.status = 'SUCCESS' AND p.paid_at IS NOT NULL")
+	if filter.EventID != nil || filter.OrganizerID != nil {
+		grossQuery = grossQuery.Joins("JOIN bookings AS b ON b.id = p.booking_id")
 	}
 	if filter.OrganizerID != nil {
-		grossQuery = grossQuery.Where("event_id IN (SELECT id FROM events WHERE organizer_id = ?)", *filter.OrganizerID)
+		grossQuery = grossQuery.Joins("JOIN events AS e ON e.id = b.event_id").
+			Where("e.organizer_id = ?", *filter.OrganizerID)
+	}
+	if filter.EventID != nil {
+		grossQuery = grossQuery.Where("b.event_id = ?", *filter.EventID)
+	}
+	if fromUTC != nil {
+		grossQuery = grossQuery.Where("COALESCE(p.paid_at, p.created_at) >= ?", *fromUTC)
+	}
+	if toUTC != nil {
+		grossQuery = grossQuery.Where("COALESCE(p.paid_at, p.created_at) <= ?", *toUTC)
 	}
 	var grossCaptured decimal.Decimal
-	_ = grossQuery.Scan(&grossCaptured)
+	if err := grossQuery.Scan(&grossCaptured).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query gross captured amount", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query gross captured amount: %w", err)
+	}
 
 	// 2. Query Refunds
 	refundQuery := r.db.WithContext(ctx).Table("refunds").
@@ -420,7 +427,10 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		refundQuery = refundQuery.Where("booking_id IN (SELECT b.id FROM bookings b JOIN events e ON e.id = b.event_id WHERE e.organizer_id = ?)", *filter.OrganizerID)
 	}
 	var totalRefunds decimal.Decimal
-	_ = refundQuery.Scan(&totalRefunds)
+	if err := refundQuery.Scan(&totalRefunds).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query total refunds", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query total refunds: %w", err)
+	}
 
 	// 3. Query Completed & Pending Settlements
 	completedSettlementsQuery := r.db.WithContext(ctx).Table("settlements").
@@ -442,7 +452,10 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		completedSettlementsQuery = completedSettlementsQuery.Where("status = ?", strings.ToUpper(filter.SettlementStatus))
 	}
 	var completedSettlements decimal.Decimal
-	_ = completedSettlementsQuery.Scan(&completedSettlements)
+	if err := completedSettlementsQuery.Scan(&completedSettlements).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query completed settlements", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query completed settlements: %w", err)
+	}
 
 	pendingSettlementsQuery := r.db.WithContext(ctx).Table("settlements").
 		Select("COALESCE(SUM(amount), 0)").
@@ -463,7 +476,10 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		pendingSettlementsQuery = pendingSettlementsQuery.Where("status = ?", strings.ToUpper(filter.SettlementStatus))
 	}
 	var pendingSettlements decimal.Decimal
-	_ = pendingSettlementsQuery.Scan(&pendingSettlements)
+	if err := pendingSettlementsQuery.Scan(&pendingSettlements).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query pending settlements", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query pending settlements: %w", err)
+	}
 
 	// 4. Authoritative Ledger Balances from Chart of Accounts
 	ledgerQuery := r.db.WithContext(ctx).Table("finance_ledger_entries AS fle").
@@ -497,7 +513,8 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 
 	var rows []ledgerAccountAggregateRow
 	if err := ledgerQuery.Group("fa.code").Scan(&rows).Error; err != nil {
-		r.logger.WarnContext(ctx, "failed to query ledger financial balances", slog.Any("error", err))
+		r.logger.ErrorContext(ctx, "failed to query ledger financial balances", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query ledger financial balances: %w", err)
 	}
 
 	platformFeeRevenue := decimal.Zero
@@ -566,7 +583,7 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 			e.id AS event_id,
 			e.title AS event_title,
 			e.organizer_id AS organizer_id,
-			COALESCE(op.business_name, u.name, 'Unknown Organizer') AS organizer_name,
+			COALESCE(NULLIF(TRIM(op.business_name), ''), NULLIF(TRIM(u.full_name), ''), 'Unknown Organizer') AS organizer_name,
 			e.status AS lifecycle,
 			COALESCE(p_agg.gross, 0) AS gross_collections,
 			COALESCE(r_agg.refunds, 0) AS refunds,
@@ -580,10 +597,11 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		LEFT JOIN organizer_profiles op ON op.organizer_id = o.id
 		LEFT JOIN users u ON u.id = o.user_id
 		LEFT JOIN (
-			SELECT event_id, COALESCE(SUM(amount), 0) AS gross
-			FROM payments
-			WHERE status = 'SUCCESS' AND paid_at IS NOT NULL
-			GROUP BY event_id
+			SELECT b.event_id, COALESCE(SUM(p.amount), 0) AS gross
+			FROM payments p
+			JOIN bookings b ON b.id = p.booking_id
+			WHERE p.status = 'SUCCESS' AND p.paid_at IS NOT NULL
+			GROUP BY b.event_id
 		) p_agg ON p_agg.event_id = e.id
 		LEFT JOIN (
 			SELECT b.event_id, COALESCE(SUM(r.amount), 0) AS refunds
@@ -641,34 +659,36 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 	}
 	eventSQL += " ORDER BY e.created_at DESC LIMIT 50"
 
-	if err := r.db.WithContext(ctx).Raw(eventSQL, eventArgs...).Scan(&eventRows).Error; err == nil {
-		for _, er := range eventRows {
-			netColl := er.GrossCollections.Sub(er.Refunds)
-			if netColl.IsNegative() {
-				netColl = decimal.Zero
-			}
-			avail := er.OrganizerEarnings.Sub(er.CompletedSettlements).Sub(er.PendingSettlements)
-			if avail.IsNegative() {
-				avail = decimal.Zero
-			}
-
-			eventBreakdowns = append(eventBreakdowns, domain.AdminFinancialEventBreakdownItem{
-				EventID:              er.EventID,
-				EventTitle:           er.EventTitle,
-				OrganizerID:          er.OrganizerID,
-				OrganizerName:        er.OrganizerName,
-				Lifecycle:            er.Lifecycle,
-				GrossCollections:     er.GrossCollections,
-				Refunds:              er.Refunds,
-				NetCollections:       netColl,
-				OrganizerEarnings:    er.OrganizerEarnings,
-				PlatformRevenue:      er.PlatformRevenue,
-				TaxLiability:         er.TaxLiability,
-				CompletedSettlements: er.CompletedSettlements,
-				PendingSettlements:   er.PendingSettlements,
-				AvailableBalance:     avail,
-			})
+	if err := r.db.WithContext(ctx).Raw(eventSQL, eventArgs...).Scan(&eventRows).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query financial event breakdown", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query financial event breakdown: %w", err)
+	}
+	for _, er := range eventRows {
+		netColl := er.GrossCollections.Sub(er.Refunds)
+		if netColl.IsNegative() {
+			netColl = decimal.Zero
 		}
+		avail := er.OrganizerEarnings.Sub(er.CompletedSettlements).Sub(er.PendingSettlements)
+		if avail.IsNegative() {
+			avail = decimal.Zero
+		}
+
+		eventBreakdowns = append(eventBreakdowns, domain.AdminFinancialEventBreakdownItem{
+			EventID:              er.EventID,
+			EventTitle:           er.EventTitle,
+			OrganizerID:          er.OrganizerID,
+			OrganizerName:        er.OrganizerName,
+			Lifecycle:            er.Lifecycle,
+			GrossCollections:     er.GrossCollections,
+			Refunds:              er.Refunds,
+			NetCollections:       netColl,
+			OrganizerEarnings:    er.OrganizerEarnings,
+			PlatformRevenue:      er.PlatformRevenue,
+			TaxLiability:         er.TaxLiability,
+			CompletedSettlements: er.CompletedSettlements,
+			PendingSettlements:   er.PendingSettlements,
+			AvailableBalance:     avail,
+		})
 	}
 
 	// 6. Build Organizer Breakdown
@@ -678,8 +698,8 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 	orgSQL := `
 		SELECT
 			o.id AS organizer_id,
-			COALESCE(op.business_name, u.name, 'Unknown Organizer') AS organizer_name,
-			COALESCE(op.email, u.email, '') AS email,
+			COALESCE(NULLIF(TRIM(op.business_name), ''), NULLIF(TRIM(u.full_name), ''), 'Unknown Organizer') AS organizer_name,
+			COALESCE(NULLIF(TRIM(op.email), ''), COALESCE(u.email, '')) AS email,
 			COUNT(DISTINCT e.id) AS total_events,
 			COALESCE(p_agg.gross, 0) AS gross_collections,
 			COALESCE(r_agg.refunds, 0) AS refunds,
@@ -693,7 +713,8 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		LEFT JOIN (
 			SELECT e2.organizer_id, COALESCE(SUM(p.amount), 0) AS gross
 			FROM payments p
-			JOIN events e2 ON e2.id = p.event_id
+			JOIN bookings b ON b.id = p.booking_id
+			JOIN events e2 ON e2.id = b.event_id
 			WHERE p.status = 'SUCCESS' AND p.paid_at IS NOT NULL
 			GROUP BY e2.organizer_id
 		) p_agg ON p_agg.organizer_id = o.id
@@ -732,27 +753,29 @@ func (r *adminLedgerRepository) GetFinancialOverview(
 		orgSQL += " AND o.id = ?"
 		orgArgs = append(orgArgs, *filter.OrganizerID)
 	}
-	orgSQL += " GROUP BY o.id, op.business_name, u.name, op.email, u.email, p_agg.gross, r_agg.refunds, fle_org.net_earnings, s_comp.settled, s_pend.pending ORDER BY net_earnings DESC LIMIT 50"
+	orgSQL += " GROUP BY o.id, op.business_name, u.full_name, op.email, u.email, p_agg.gross, r_agg.refunds, fle_org.net_earnings, s_comp.settled, s_pend.pending ORDER BY net_earnings DESC LIMIT 50"
 
-	if err := r.db.WithContext(ctx).Raw(orgSQL, orgArgs...).Scan(&orgRows).Error; err == nil {
-		for _, org := range orgRows {
-			avail := org.NetEarnings.Sub(org.CompletedSettlements).Sub(org.PendingSettlements)
-			if avail.IsNegative() {
-				avail = decimal.Zero
-			}
-			organizerBreakdowns = append(organizerBreakdowns, domain.AdminFinancialOrganizerBreakdownItem{
-				OrganizerID:          org.OrganizerID,
-				OrganizerName:        org.OrganizerName,
-				Email:                org.Email,
-				TotalEvents:          org.TotalEvents,
-				GrossCollections:     org.GrossCollections,
-				Refunds:              org.Refunds,
-				NetEarnings:          org.NetEarnings,
-				CompletedSettlements: org.CompletedSettlements,
-				PendingSettlements:   org.PendingSettlements,
-				AvailableBalance:     avail,
-			})
+	if err := r.db.WithContext(ctx).Raw(orgSQL, orgArgs...).Scan(&orgRows).Error; err != nil {
+		r.logger.ErrorContext(ctx, "failed to query financial organizer breakdown", slog.Any("error", err))
+		return nil, fmt.Errorf("failed to query financial organizer breakdown: %w", err)
+	}
+	for _, org := range orgRows {
+		avail := org.NetEarnings.Sub(org.CompletedSettlements).Sub(org.PendingSettlements)
+		if avail.IsNegative() {
+			avail = decimal.Zero
 		}
+		organizerBreakdowns = append(organizerBreakdowns, domain.AdminFinancialOrganizerBreakdownItem{
+			OrganizerID:          org.OrganizerID,
+			OrganizerName:        org.OrganizerName,
+			Email:                org.Email,
+			TotalEvents:          org.TotalEvents,
+			GrossCollections:     org.GrossCollections,
+			Refunds:              org.Refunds,
+			NetEarnings:          org.NetEarnings,
+			CompletedSettlements: org.CompletedSettlements,
+			PendingSettlements:   org.PendingSettlements,
+			AvailableBalance:     avail,
+		})
 	}
 
 	return &domain.AdminFinancialOverviewResponse{

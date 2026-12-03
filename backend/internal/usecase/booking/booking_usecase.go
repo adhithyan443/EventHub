@@ -16,11 +16,20 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// RefundProcessor defines optional delegation to the centralized RefundUsecase for locking and gateway reconciliation.
+type RefundProcessor interface {
+	ProcessPendingRefund(ctx context.Context, refundID uuid.UUID) (*domain.Refund, error)
+	GetRefundsByBookingID(ctx context.Context, bookingID uuid.UUID) ([]domain.Refund, error)
+}
+
 type BookingUsecase struct {
 	transactionManager domain.TransactionManager
 	refundProvider     domain.PaymentRefundProvider
+	refundProcessor    RefundProcessor
 	receiptPDFService  *invoice.ReceiptPDFService
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewBookingUsecase(
@@ -31,12 +40,43 @@ func NewBookingUsecase(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &BookingUsecase{
 		transactionManager: transactionManager,
 		refundProvider:     refundProvider,
 		receiptPDFService:  invoice.NewReceiptPDFService(),
 		logger:             logger,
+		appLocation:        defaultLoc,
 	}
+}
+
+func (u *BookingUsecase) SetRefundProcessor(processor RefundProcessor) {
+	u.refundProcessor = processor
+}
+
+func (u *BookingUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *BookingUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *BookingUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *BookingUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().In(u.appLoc())
+	}
+	return time.Now().In(u.appLoc())
 }
 
 type CreateBookingRequest struct {
@@ -60,7 +100,7 @@ func (u *BookingUsecase) CreateBooking(
 
 	err := u.transactionManager.WithinTransaction(
 		func(tx domain.TransactionRepositories) error {
-			now := time.Now()
+			now := u.now()
 
 			checkout, err := tx.CheckoutRepository().FindByID(
 				ctx,
@@ -114,16 +154,16 @@ func (u *BookingUsecase) CreateBooking(
 				return domain.ErrInvalidReservationRequest
 			}
 
-			// Validate that the event is public and not cancelled.
-			if tx.EventRepository() != nil {
-				event, evErr := tx.EventRepository().FindByID(reservation.EventID)
-				if evErr == nil {
-					if event.Status != domain.EventStatusPublished {
-						return domain.ErrEventNotPublic
-					}
-				} else if !errors.Is(evErr, domain.ErrEventNotFound) {
-					return evErr
-				}
+			// Enforce publication status, active schedule lifecycle, and sales window for new purchases.
+			if err := domain.ValidateEventPurchaseByRepositories(
+				tx.EventRepository(),
+				tx.EventScheduleRepository(),
+				tx.EventSettingRepository(),
+				reservation.EventID,
+				now,
+				u.appLoc(),
+			); err != nil {
+				return err
 			}
 
 			reservationItems, err := tx.SeatReservationRepository().
@@ -263,11 +303,23 @@ func (u *BookingUsecase) CreateBooking(
 			)
 		}
 
-		u.logger.ErrorContext(ctx, "booking creation failed",
-			slog.String("checkout_id", req.CheckoutID.String()),
-			slog.String("user_id", req.UserID.String()),
-			slog.String("error", err.Error()),
-		)
+		if errors.Is(err, domain.ErrInvalidReservationRequest) ||
+			errors.Is(err, domain.ErrEventNotPublic) ||
+			errors.Is(err, domain.ErrEventNotFound) ||
+			errors.Is(err, domain.ErrCheckoutNotFound) ||
+			errors.Is(err, domain.ErrSeatReservationNotFound) {
+			u.logger.WarnContext(ctx, "booking creation rejected",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		} else {
+			u.logger.ErrorContext(ctx, "booking creation failed",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("user_id", req.UserID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
 		return nil, err
 	}
 
@@ -437,6 +489,87 @@ func (u *BookingUsecase) populateBookingSeats(
 	return nil
 }
 
+func (u *BookingUsecase) isBookingEligibleForOnlineAccess(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	booking *domain.Booking,
+) (bool, string) {
+	if booking == nil {
+		return false, "missing_booking"
+	}
+
+	status := strings.ToUpper(strings.TrimSpace(booking.Status))
+	if status != domain.BookingStatusConfirmed && status != domain.BookingStatusPartiallyCancelled {
+		return false, "booking_status_" + strings.ToLower(status)
+	}
+
+	if ticketRepo := tx.TicketRepository(); ticketRepo != nil {
+		tickets, err := ticketRepo.FindByBookingID(ctx, booking.ID)
+		if err != nil {
+			u.logger.WarnContext(ctx, "failed to verify tickets for online meeting access",
+				slog.String("booking_id", booking.ID.String()),
+				slog.Any("error", err),
+			)
+			return false, "ticket_verification_failed"
+		}
+		if len(tickets) > 0 {
+			hasActiveTicket := false
+			for _, tk := range tickets {
+				tkStatus := strings.ToUpper(strings.TrimSpace(tk.Status))
+				if tkStatus != domain.TicketStatusCancelled && tkStatus != domain.TicketStatusRefunded {
+					hasActiveTicket = true
+					break
+				}
+			}
+			if !hasActiveTicket {
+				return false, "no_active_tickets"
+			}
+		}
+	}
+
+	if payRepo := tx.PaymentRepository(); payRepo != nil {
+		payments, err := payRepo.FindByBookingID(ctx, booking.ID.String())
+		if err != nil {
+			u.logger.WarnContext(ctx, "failed to verify payments for online meeting access",
+				slog.String("booking_id", booking.ID.String()),
+				slog.Any("error", err),
+			)
+			return false, "payment_verification_failed"
+		}
+		if len(payments) > 0 {
+			var successfulPayment *domain.Payment
+			for i := range payments {
+				if strings.EqualFold(strings.TrimSpace(string(payments[i].Status)), string(domain.PaymentStatusSuccess)) {
+					successfulPayment = &payments[i]
+					break
+				}
+			}
+			if successfulPayment == nil {
+				return false, "payment_not_confirmed"
+			}
+
+			if refundRepo := tx.RefundRepository(); refundRepo != nil && successfulPayment.Amount.GreaterThan(decimal.Zero) {
+				if paymentUUID, parseErr := uuid.Parse(successfulPayment.ID); parseErr == nil {
+					refunds, rErr := refundRepo.FindByPaymentID(ctx, paymentUUID)
+					if rErr == nil && len(refunds) > 0 {
+						totalRefunded := decimal.Zero
+						for _, ref := range refunds {
+							if strings.EqualFold(strings.TrimSpace(ref.Status), domain.RefundStatusSuccess) {
+								totalRefunded = totalRefunded.Add(ref.Amount)
+							}
+						}
+						if totalRefunded.GreaterThanOrEqual(successfulPayment.Amount) {
+							return false, "payment_fully_refunded"
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return true, "confirmed"
+}
+
 // GetBookingByID returns a specific booking and its associated items only when it belongs to the authenticated user.
 func (u *BookingUsecase) GetBookingByID(
 	ctx context.Context,
@@ -493,9 +626,41 @@ func (u *BookingUsecase) GetBookingByID(
 			}
 
 			booking.Seats = seats
+
+			var eventType string
+			var onlineURL string
+			if eventRepo := tx.EventRepository(); eventRepo != nil {
+				if ev, evErr := eventRepo.FindByID(booking.EventID); evErr == nil && ev != nil {
+					eventType = ev.EventType
+					if ev.EventType == domain.EventTypeOnline || ev.EventType == domain.EventTypeHybrid {
+						if eligible, reason := u.isBookingEligibleForOnlineAccess(ctx, tx, booking); eligible {
+							onlineURL = strings.TrimSpace(ev.OnlineURL)
+						} else {
+							u.logger.InfoContext(ctx, "booking_online_url_withheld",
+								slog.String("booking_id", booking.ID.String()),
+								slog.String("user_id", userID.String()),
+								slog.String("event_id", booking.EventID.String()),
+								slog.String("event_type", ev.EventType),
+								slog.String("reason", reason),
+							)
+						}
+					}
+				}
+			}
+
+			var refunds []domain.Refund
+			if refRepo := tx.RefundRepository(); refRepo != nil {
+				if refs, rErr := refRepo.FindByBookingID(ctx, booking.ID); rErr == nil {
+					refunds = refs
+				}
+			}
+
 			result = &domain.BookingWithItems{
-				Booking: *booking,
-				Items:   items,
+				Booking:   *booking,
+				Items:     items,
+				EventType: eventType,
+				OnlineURL: onlineURL,
+				Refunds:   refunds,
 			}
 			return nil
 		},
@@ -516,9 +681,85 @@ func (u *BookingUsecase) GetBookingByID(
 	u.logger.InfoContext(ctx, "customer booking retrieved",
 		slog.String("booking_id", bookingID.String()),
 		slog.String("user_id", userID.String()),
+		slog.Bool("online_access_granted", result.OnlineURL != ""),
 	)
 
 	return result, nil
+}
+
+// GetBookingMeetingAccess returns the online meeting URL exclusively for the owner of an active confirmed ONLINE or HYBRID booking.
+func (u *BookingUsecase) GetBookingMeetingAccess(
+	ctx context.Context,
+	userID uuid.UUID,
+	bookingID uuid.UUID,
+) (*domain.BookingMeetingAccess, error) {
+	if userID == uuid.Nil || bookingID == uuid.Nil {
+		return nil, domain.ErrBookingNotFound
+	}
+
+	var access *domain.BookingMeetingAccess
+
+	err := u.transactionManager.WithinTransaction(
+		func(tx domain.TransactionRepositories) error {
+			booking, _, err := tx.BookingRepository().FindWithItemsByID(ctx, bookingID)
+			if err != nil {
+				return err
+			}
+
+			// Do not disclose existence of another customer's booking.
+			if booking.UserID != userID {
+				u.logger.WarnContext(ctx, "booking_meeting_access_denied_ownership",
+					slog.String("user_id", userID.String()),
+					slog.String("booking_id", bookingID.String()),
+				)
+				return domain.ErrBookingNotFound
+			}
+
+			if eligible, reason := u.isBookingEligibleForOnlineAccess(ctx, tx, booking); !eligible {
+				u.logger.WarnContext(ctx, "booking_meeting_access_denied_status",
+					slog.String("user_id", userID.String()),
+					slog.String("booking_id", bookingID.String()),
+					slog.String("booking_status", booking.Status),
+					slog.String("reason", reason),
+				)
+				return domain.ErrMeetingAccessDenied
+			}
+
+			event, err := tx.EventRepository().FindByID(booking.EventID)
+			if err != nil {
+				return err
+			}
+
+			if event.EventType != domain.EventTypeOnline && event.EventType != domain.EventTypeHybrid {
+				return domain.ErrMeetingAccessUnavailable
+			}
+
+			trimmedURL := strings.TrimSpace(event.OnlineURL)
+			if trimmedURL == "" {
+				return domain.ErrMeetingAccessUnavailable
+			}
+
+			access = &domain.BookingMeetingAccess{
+				BookingID: booking.ID,
+				EventID:   event.ID,
+				EventType: event.EventType,
+				OnlineURL: trimmedURL,
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	u.logger.InfoContext(ctx, "booking_meeting_access_granted",
+		slog.String("user_id", userID.String()),
+		slog.String("booking_id", bookingID.String()),
+		slog.String("event_id", access.EventID.String()),
+		slog.String("event_type", access.EventType),
+	)
+
+	return access, nil
 }
 
 func (u *BookingUsecase) getExistingBookingAfterConflict(
@@ -775,7 +1016,7 @@ func (u *BookingUsecase) CancelBooking(
 		remainingValidCount  int
 		targetBookingStatus  string
 		allExistingRefunds   []domain.Refund
-		now                  = time.Now()
+		now                  = u.now()
 	)
 
 	// Phase 1: Validate booking state, policy, deadline, tickets, cancel tickets & release inventory in DB.
@@ -789,6 +1030,7 @@ func (u *BookingUsecase) CancelBooking(
 
 			if booking.UserID != userID {
 				u.logger.WarnContext(ctx, "unauthorized booking cancellation attempt",
+					slog.String("request_id", extractRequestID(ctx)),
 					slog.String("booking_id", bookingID.String()),
 					slog.String("user_id", userID.String()),
 				)
@@ -820,17 +1062,18 @@ func (u *BookingUsecase) CancelBooking(
 			}
 
 			// Check if this is a RETRY or RECOVERY of an earlier cancellation attempt:
-			var retryRefund *domain.Refund
+			var failedOrPendingRefunds []*domain.Refund
 			for i := range allExistingRefunds {
 				r := &allExistingRefunds[i]
 				if r.Status == domain.RefundStatusFailed || r.Status == domain.RefundStatusPending {
-					retryRefund = r
-					break
+					failedOrPendingRefunds = append(failedOrPendingRefunds, r)
 				}
 			}
 
-			if retryRefund != nil {
+			var retryRefund *domain.Refund
+			if len(failedOrPendingRefunds) > 0 {
 				if len(uniqueRequestedTicketIDs) > 0 {
+					var reqCancelledTickets []domain.Ticket
 					allReqCancelled := true
 					for _, reqID := range uniqueRequestedTicketIDs {
 						tk, exists := ticketByID[reqID]
@@ -842,13 +1085,25 @@ func (u *BookingUsecase) CancelBooking(
 							allReqCancelled = false
 							break
 						}
+						reqCancelledTickets = append(reqCancelledTickets, tk)
 					}
 					if allReqCancelled {
 						isRefundRetry = true
+						expectedRetryAmount := u.computePolicyRefundAmount(ctx, tx, booking, reqCancelledTickets, allTickets)
+						for _, candidate := range failedOrPendingRefunds {
+							if expectedRetryAmount.IsPositive() && candidate.Amount.Equal(expectedRetryAmount) {
+								retryRefund = candidate
+								break
+							}
+						}
+						if retryRefund == nil {
+							retryRefund = failedOrPendingRefunds[0]
+						}
 					}
 				} else {
 					if (booking.Status == domain.BookingStatusCancelled || totalValidTickets == 0) && len(allCancelledTickets) > 0 {
 						isRefundRetry = true
+						retryRefund = failedOrPendingRefunds[0]
 					}
 				}
 			}
@@ -858,7 +1113,7 @@ func (u *BookingUsecase) CancelBooking(
 				// Tickets are already cancelled and inventory was already restored in the initial attempt.
 				// Do not re-cancel tickets and do not re-release inventory!
 				pendingRefund = retryRefund
-				if pendingRefund.Status != domain.RefundStatusPending {
+				if pendingRefund.Status == domain.RefundStatusFailed {
 					pendingRefund.Status = domain.RefundStatusPending
 					pendingRefund.UpdatedAt = now
 					if err := tx.RefundRepository().Update(ctx, pendingRefund); err != nil {
@@ -894,10 +1149,13 @@ func (u *BookingUsecase) CancelBooking(
 				return nil
 			}
 
-			// Not a retry/recovery: check for in-progress refund conflict (PENDING within last 2 minutes without gateway id)
+			// Not a retry/recovery: check for in-progress refund conflict
 			for i := range allExistingRefunds {
 				r := &allExistingRefunds[i]
-				if r.Status == domain.RefundStatusPending && (r.GatewayRefundID == nil || *r.GatewayRefundID == "") && time.Since(r.CreatedAt) < 2*time.Minute {
+				if r.Status == domain.RefundStatusProcessing && now.Sub(r.UpdatedAt) < 5*time.Minute {
+					return domain.ErrRefundInProgress
+				}
+				if r.Status == domain.RefundStatusPending && (r.GatewayRefundID == nil || *r.GatewayRefundID == "") && now.Sub(r.CreatedAt) < 2*time.Minute {
 					return domain.ErrRefundInProgress
 				}
 			}
@@ -911,11 +1169,17 @@ func (u *BookingUsecase) CancelBooking(
 				return domain.ErrBookingCannotBeCancelled
 			}
 
+			if eventRepo := tx.EventRepository(); eventRepo != nil {
+				if ev, evErr := eventRepo.FindByID(booking.EventID); evErr == nil && ev != nil && ev.Status == domain.EventStatusCancelled {
+					return domain.ErrBookingCannotBeCancelled
+				}
+			}
+
 			if !booking.CancellationAllowed {
 				return domain.ErrCancellationNotAllowed
 			}
 
-			// Validate deadline against event start time.
+			// Validate deadline against event start time in configured APP_TIMEZONE.
 			schedule, err := tx.EventScheduleRepository().FindByEventID(booking.EventID)
 			if err != nil {
 				return err
@@ -924,23 +1188,11 @@ func (u *BookingUsecase) CancelBooking(
 				return domain.ErrEventNotFound
 			}
 
-			eventStartTime := schedule.EventDate
-			if !schedule.StartTime.IsZero() {
-				eventStartTime = time.Date(
-					schedule.EventDate.Year(),
-					schedule.EventDate.Month(),
-					schedule.EventDate.Day(),
-					schedule.StartTime.Hour(),
-					schedule.StartTime.Minute(),
-					schedule.StartTime.Second(),
-					0,
-					schedule.EventDate.Location(),
-				)
-			}
-
+			eventStartTime := resolveScheduleStartTimeInLocation(schedule, u.appLoc())
 			deadline := eventStartTime.Add(-time.Duration(booking.CancellationDeadlineHours) * time.Hour)
 			if now.After(deadline) {
 				u.logger.WarnContext(ctx, "booking cancellation rejected: deadline passed",
+					slog.String("request_id", extractRequestID(ctx)),
 					slog.String("booking_id", bookingID.String()),
 					slog.Time("event_start_time", eventStartTime),
 					slog.Time("deadline", deadline),
@@ -1203,18 +1455,173 @@ func (u *BookingUsecase) CancelBooking(
 		}, nil
 	}
 
-	// Gateway execution outside DB transaction.
+	// Gateway execution outside DB transaction: delegate to centralized RefundProcessor when configured.
+	processedRefund, err := u.executeGatewayRefund(ctx, booking, pendingRefund, successfulPayment, allExistingRefunds)
+	if err != nil {
+		return nil, err
+	}
+
+	gatewayRefundRef := ""
+	if processedRefund.GatewayRefundID != nil {
+		gatewayRefundRef = *processedRefund.GatewayRefundID
+	}
+	completedAt := u.now()
+	if processedRefund.ProcessedAt != nil {
+		completedAt = *processedRefund.ProcessedAt
+	}
+
+	u.logger.InfoContext(ctx, "booking_cancelled_with_refund_success",
+		slog.String("request_id", extractRequestID(ctx)),
+		slog.String("booking_id", booking.ID.String()),
+		slog.String("booking_number", booking.BookingNumber),
+		slog.String("status", targetBookingStatus),
+		slog.String("refund_id", processedRefund.ID.String()),
+		slog.String("gateway_refund_id", gatewayRefundRef),
+		slog.String("refund_amount", processedRefund.Amount.String()),
+		slog.String("refund_status", processedRefund.Status),
+		slog.String("refund_policy", booking.RefundPolicy),
+		slog.Int("cancelled_ticket_count", len(cancelledTicketIDs)),
+		slog.Int("remaining_ticket_count", remainingValidCount),
+	)
+
+	return &CancelBookingOutput{
+		BookingID:            booking.ID,
+		BookingNumber:        booking.BookingNumber,
+		Status:               targetBookingStatus,
+		RefundAmount:         processedRefund.Amount,
+		RefundStatus:         processedRefund.Status,
+		RefundID:             gatewayRefundRef,
+		CancelledTicketIDs:   cancelledTicketIDs,
+		RemainingTicketCount: remainingValidCount,
+		CancelledAt:          completedAt,
+	}, nil
+}
+
+func resolveScheduleStartTimeInLocation(schedule *domain.EventSchedule, loc *time.Location) time.Time {
+	if schedule == nil {
+		return time.Time{}
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	if startAt, _, err := domain.ComputeEventScheduleWindow(schedule, loc); err == nil {
+		return startAt
+	}
+	year, month, day := schedule.EventDate.Date()
+	if schedule.IsAllDay || schedule.StartTime.IsZero() {
+		return time.Date(year, month, day, 0, 0, 0, 0, loc)
+	}
+	return time.Date(year, month, day, schedule.StartTime.Hour(), schedule.StartTime.Minute(), schedule.StartTime.Second(), 0, loc)
+}
+
+func (u *BookingUsecase) computePolicyRefundAmount(
+	ctx context.Context,
+	tx domain.TransactionRepositories,
+	booking *domain.Booking,
+	ticketsSubset []domain.Ticket,
+	allTickets []domain.Ticket,
+) decimal.Decimal {
+	if booking == nil || !booking.Total.IsPositive() {
+		return decimal.Zero
+	}
+	items, _ := tx.BookingRepository().FindItemsByBookingID(ctx, booking.ID)
+	itemByID := make(map[uuid.UUID]domain.BookingItem, len(items))
+	for _, it := range items {
+		itemByID[it.ID] = it
+	}
+	var sum decimal.Decimal
+	for _, tk := range ticketsSubset {
+		p := tk.Price
+		if p.IsZero() {
+			if it, ok := itemByID[tk.BookingItemID]; ok && it.UnitPrice.IsPositive() {
+				p = it.UnitPrice
+			}
+		}
+		sum = sum.Add(p)
+	}
+	var paidPortion decimal.Decimal
+	if len(allTickets) > 0 && len(ticketsSubset) == len(allTickets) {
+		paidPortion = booking.Total
+	} else if booking.Subtotal.IsPositive() && sum.IsPositive() {
+		ratio := sum.Div(booking.Subtotal)
+		if ratio.GreaterThan(decimal.NewFromInt(1)) {
+			ratio = decimal.NewFromInt(1)
+		}
+		paidPortion = booking.Total.Mul(ratio)
+	} else if len(allTickets) > 0 && len(ticketsSubset) > 0 {
+		ratio := decimal.NewFromInt(int64(len(ticketsSubset))).Div(decimal.NewFromInt(int64(len(allTickets))))
+		paidPortion = booking.Total.Mul(ratio)
+	} else {
+		paidPortion = booking.Total
+	}
+	switch strings.ToUpper(strings.TrimSpace(booking.RefundPolicy)) {
+	case domain.RefundPolicyFull:
+		return paidPortion.RoundBank(2)
+	case domain.RefundPolicyPartial:
+		if booking.RefundPercentage <= 0 {
+			return decimal.Zero
+		}
+		return paidPortion.Mul(decimal.NewFromInt(int64(booking.RefundPercentage))).Div(decimal.NewFromInt(100)).RoundBank(2)
+	default:
+		return decimal.Zero
+	}
+}
+
+func normalizeProviderRefundStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "processed", "success":
+		return domain.RefundStatusSuccess
+	case "pending":
+		return domain.RefundStatusPending
+	case "processing":
+		return domain.RefundStatusProcessing
+	case "failed":
+		return domain.RefundStatusFailed
+	default:
+		return strings.ToUpper(strings.TrimSpace(raw))
+	}
+}
+
+func (u *BookingUsecase) executeGatewayRefund(
+	ctx context.Context,
+	booking *domain.Booking,
+	pendingRefund *domain.Refund,
+	successfulPayment *domain.Payment,
+	allExistingRefunds []domain.Refund,
+) (*domain.Refund, error) {
+	if u.refundProcessor != nil {
+		processed, err := u.refundProcessor.ProcessPendingRefund(ctx, pendingRefund.ID)
+		if err != nil {
+			u.logger.ErrorContext(ctx, "booking_refund_processor_failed",
+				slog.String("request_id", extractRequestID(ctx)),
+				slog.String("booking_id", booking.ID.String()),
+				slog.String("refund_id", pendingRefund.ID.String()),
+				slog.Any("error", err),
+			)
+			return nil, err
+		}
+		return processed, nil
+	}
+
 	if u.refundProvider == nil {
-		u.logger.ErrorContext(ctx, "refund provider not configured")
+		u.logger.ErrorContext(ctx, "refund provider not configured",
+			slog.String("request_id", extractRequestID(ctx)),
+			slog.String("booking_id", booking.ID.String()),
+		)
 		return nil, errors.New("refund provider not configured")
 	}
 
-	gatewayPaymentID := *successfulPayment.TransactionID
+	gatewayPaymentID := ""
+	if successfulPayment != nil && successfulPayment.TransactionID != nil {
+		gatewayPaymentID = strings.TrimSpace(*successfulPayment.TransactionID)
+	}
+	if gatewayPaymentID == "" {
+		return nil, domain.ErrPaymentNotFound
+	}
 	idempotencyKey := pendingRefund.ID.String()
+	refundAmount := pendingRefund.Amount
 
 	var refundResult *domain.RefundResult
-
-	// 1. If pendingRefund already has a GatewayRefundID, use it directly.
 	if pendingRefund.GatewayRefundID != nil && *pendingRefund.GatewayRefundID != "" {
 		refundResult = &domain.RefundResult{
 			RefundID: *pendingRefund.GatewayRefundID,
@@ -1224,14 +1631,13 @@ func (u *BookingUsecase) CancelBooking(
 		}
 	}
 
-	// 2. Preflight Gateway Reconciliation: Check if a refund was already accepted by the gateway
-	// for this booking before issuing a new gateway refund call.
 	if refundResult == nil {
 		gatewayRefunds, fetchErr := u.refundProvider.FetchRefunds(ctx, gatewayPaymentID)
 		if fetchErr == nil && len(gatewayRefunds) > 0 {
 			refundResult = findMatchingGatewayRefund(gatewayRefunds, booking.ID, &pendingRefund.ID, refundAmount, allExistingRefunds)
 			if refundResult != nil {
 				u.logger.InfoContext(ctx, "reconciled_existing_gateway_refund_preflight",
+					slog.String("request_id", extractRequestID(ctx)),
 					slog.String("booking_id", booking.ID.String()),
 					slog.String("gateway_refund_id", refundResult.RefundID),
 					slog.String("status", refundResult.Status),
@@ -1240,18 +1646,23 @@ func (u *BookingUsecase) CancelBooking(
 		}
 	}
 
-	// 3. Issue Gateway Refund if no existing gateway refund was discovered.
 	if refundResult == nil {
 		res, gatewayErr := u.refundProvider.Refund(ctx, gatewayPaymentID, refundAmount, "INR", idempotencyKey)
-		if gatewayErr == nil && res != nil && (res.Status == domain.RefundStatusSuccess || res.Status == domain.RefundStatusPending || res.Status == domain.RefundStatusProcessing) {
+		normalized := ""
+		if res != nil {
+			normalized = normalizeProviderRefundStatus(res.Status)
+		}
+		if gatewayErr == nil && res != nil && (normalized == domain.RefundStatusSuccess || normalized == domain.RefundStatusPending || normalized == domain.RefundStatusProcessing) {
+			res.Status = normalized
 			refundResult = res
 		} else {
-			// 4. Ambiguous Timeout Recovery / Post-failure Reconciliation:
 			reconciledRefunds, fetchErr := u.refundProvider.FetchRefunds(ctx, gatewayPaymentID)
 			if fetchErr == nil && len(reconciledRefunds) > 0 {
 				matched := findMatchingGatewayRefund(reconciledRefunds, booking.ID, &pendingRefund.ID, refundAmount, allExistingRefunds)
 				if matched != nil {
+					matched.Status = normalizeProviderRefundStatus(matched.Status)
 					u.logger.InfoContext(ctx, "recovered_refund_from_gateway_reconciliation",
+						slog.String("request_id", extractRequestID(ctx)),
 						slog.String("booking_id", booking.ID.String()),
 						slog.String("gateway_refund_id", matched.RefundID),
 						slog.String("status", matched.Status),
@@ -1260,15 +1671,16 @@ func (u *BookingUsecase) CancelBooking(
 				}
 			}
 
-			// If still no refund found, this is a confirmed gateway failure.
 			if refundResult == nil {
+				failTime := u.now()
 				_ = u.transactionManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
 					pendingRefund.Status = domain.RefundStatusFailed
-					pendingRefund.UpdatedAt = time.Now()
+					pendingRefund.UpdatedAt = failTime
 					return tx.RefundRepository().Update(ctx, pendingRefund)
 				})
 
 				u.logger.ErrorContext(ctx, "booking_cancellation_gateway_refund_failed",
+					slog.String("request_id", extractRequestID(ctx)),
 					slog.String("booking_id", booking.ID.String()),
 					slog.String("refund_id", pendingRefund.ID.String()),
 					slog.String("gateway_payment_id", gatewayPaymentID),
@@ -1283,50 +1695,175 @@ func (u *BookingUsecase) CancelBooking(
 		}
 	}
 
-	// Gateway confirmed refund: update refund record.
-	completionTime := time.Now()
-	err = u.transactionManager.WithinTransaction(
+	completionTime := u.now()
+	finalStatus := normalizeProviderRefundStatus(refundResult.Status)
+	err := u.transactionManager.WithinTransaction(
 		func(tx domain.TransactionRepositories) error {
-			pendingRefund.Status = refundResult.Status
+			locked, lockErr := tx.RefundRepository().FindByIDForUpdate(ctx, pendingRefund.ID)
+			if lockErr == nil && locked != nil {
+				if locked.Status == domain.RefundStatusSuccess {
+					pendingRefund = locked
+					return nil
+				}
+				pendingRefund = locked
+			}
+			pendingRefund.Status = finalStatus
 			pendingRefund.GatewayRefundID = &refundResult.RefundID
-			pendingRefund.ProcessedAt = &completionTime
+			if finalStatus == domain.RefundStatusSuccess {
+				pendingRefund.ProcessedAt = &completionTime
+			}
 			pendingRefund.UpdatedAt = completionTime
 			return tx.RefundRepository().Update(ctx, pendingRefund)
 		},
 	)
 	if err != nil {
 		u.logger.ErrorContext(ctx, "booking_cancellation_refund_update_failed",
+			slog.String("request_id", extractRequestID(ctx)),
 			slog.String("booking_id", booking.ID.String()),
 			slog.String("refund_id", pendingRefund.ID.String()),
 			slog.Any("error", err),
 		)
 		return nil, err
 	}
+	return pendingRefund, nil
+}
 
-	u.logger.InfoContext(ctx, "booking_cancelled_with_refund_success",
-		slog.String("booking_id", booking.ID.String()),
-		slog.String("booking_number", booking.BookingNumber),
-		slog.String("status", targetBookingStatus),
-		slog.String("refund_id", pendingRefund.ID.String()),
-		slog.String("gateway_refund_id", refundResult.RefundID),
-		slog.String("refund_amount", refundAmount.String()),
-		slog.String("refund_status", refundResult.Status),
-		slog.String("refund_policy", booking.RefundPolicy),
-		slog.Int("cancelled_ticket_count", len(cancelledTicketIDs)),
-		slog.Int("remaining_ticket_count", remainingValidCount),
+// GetBookingRefunds lists all refund records associated with the authenticated customer's booking.
+func (u *BookingUsecase) GetBookingRefunds(
+	ctx context.Context,
+	userID uuid.UUID,
+	bookingID uuid.UUID,
+) ([]domain.Refund, error) {
+	if userID == uuid.Nil || bookingID == uuid.Nil {
+		return nil, domain.ErrBookingNotFound
+	}
+
+	var refunds []domain.Refund
+	err := u.transactionManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+		booking, _, bErr := tx.BookingRepository().FindWithItemsByID(ctx, bookingID)
+		if bErr != nil {
+			return bErr
+		}
+		if booking.UserID != userID {
+			u.logger.WarnContext(ctx, "booking_refunds_access_denied",
+				slog.String("request_id", extractRequestID(ctx)),
+				slog.String("user_id", userID.String()),
+				slog.String("booking_id", bookingID.String()),
+			)
+			return domain.ErrBookingNotFound
+		}
+		if tx.RefundRepository() != nil {
+			refs, rErr := tx.RefundRepository().FindByBookingID(ctx, bookingID)
+			if rErr != nil {
+				return rErr
+			}
+			refunds = refs
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if refunds == nil {
+		refunds = []domain.Refund{}
+	}
+	return refunds, nil
+}
+
+// RetryBookingRefund safely retries a failed or stalled refund for an owned booking without modifying inventory.
+func (u *BookingUsecase) RetryBookingRefund(
+	ctx context.Context,
+	userID uuid.UUID,
+	bookingID uuid.UUID,
+	refundID uuid.UUID,
+) (*domain.Refund, error) {
+	if userID == uuid.Nil || bookingID == uuid.Nil || refundID == uuid.Nil {
+		return nil, domain.ErrRefundNotFound
+	}
+
+	var (
+		booking           *domain.Booking
+		targetRefund      *domain.Refund
+		successfulPayment *domain.Payment
+		allExisting       []domain.Refund
 	)
 
-	return &CancelBookingOutput{
-		BookingID:            booking.ID,
-		BookingNumber:        booking.BookingNumber,
-		Status:               targetBookingStatus,
-		RefundAmount:         refundAmount,
-		RefundStatus:         refundResult.Status,
-		RefundID:             refundResult.RefundID,
-		CancelledTicketIDs:   cancelledTicketIDs,
-		RemainingTicketCount: remainingValidCount,
-		CancelledAt:          completionTime,
-	}, nil
+	err := u.transactionManager.WithinTransaction(func(tx domain.TransactionRepositories) error {
+		bk, err := tx.BookingRepository().FindByIDForUpdate(ctx, bookingID)
+		if err != nil {
+			return err
+		}
+		if bk.UserID != userID {
+			u.logger.WarnContext(ctx, "booking_refund_retry_unauthorized",
+				slog.String("request_id", extractRequestID(ctx)),
+				slog.String("user_id", userID.String()),
+				slog.String("booking_id", bookingID.String()),
+			)
+			return domain.ErrBookingNotFound
+		}
+		booking = bk
+
+		ref, err := tx.RefundRepository().FindByIDForUpdate(ctx, refundID)
+		if err != nil {
+			return err
+		}
+		if ref.BookingID != bookingID {
+			return domain.ErrRefundNotFound
+		}
+		if ref.Status == domain.RefundStatusSuccess {
+			return domain.ErrRefundAlreadyProcessed
+		}
+		if ref.Status == domain.RefundStatusProcessing && u.now().Sub(ref.UpdatedAt) < 5*time.Minute {
+			return domain.ErrRefundInProgress
+		}
+
+		allExisting, err = tx.RefundRepository().FindByBookingID(ctx, bookingID)
+		if err != nil {
+			return err
+		}
+
+		payments, err := tx.PaymentRepository().FindByBookingID(ctx, bookingID.String())
+		if err != nil {
+			return err
+		}
+		for i := range payments {
+			if payments[i].Status == domain.PaymentStatusSuccess || payments[i].Status == domain.PaymentStatusRefundRequired {
+				successfulPayment = &payments[i]
+				break
+			}
+		}
+		if successfulPayment == nil || successfulPayment.TransactionID == nil || strings.TrimSpace(*successfulPayment.TransactionID) == "" {
+			return domain.ErrPaymentNotFound
+		}
+
+		if ref.Status == domain.RefundStatusFailed {
+			ref.Status = domain.RefundStatusPending
+			ref.UpdatedAt = u.now()
+			if err := tx.RefundRepository().Update(ctx, ref); err != nil {
+				return err
+			}
+		}
+		targetRefund = ref
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	processed, err := u.executeGatewayRefund(ctx, booking, targetRefund, successfulPayment, allExisting)
+	if err != nil {
+		return nil, err
+	}
+
+	u.logger.InfoContext(ctx, "booking_refund_retried_successfully",
+		slog.String("request_id", extractRequestID(ctx)),
+		slog.String("user_id", userID.String()),
+		slog.String("booking_id", bookingID.String()),
+		slog.String("refund_id", processed.ID.String()),
+		slog.String("refund_status", processed.Status),
+		slog.String("refund_amount", processed.Amount.String()),
+	)
+	return processed, nil
 }
 
 func (u *BookingUsecase) restoreInventoryForTickets(
@@ -1603,7 +2140,9 @@ func (u *BookingUsecase) GetBookingInvoice(
 			d.Event.VenueName = invoice.VenueName
 			d.Event.VenueAddress = invoice.VenueAddress
 			d.Event.IsOnline = invoice.IsOnline
-			d.Event.OnlineDetails = invoice.OnlineDetails
+			if eligible, _ := u.isBookingEligibleForOnlineAccess(ctx, tx, booking); eligible {
+				d.Event.OnlineDetails = invoice.OnlineDetails
+			}
 
 			d.Issuer.IssuerName = invoice.IssuerName
 			d.Issuer.OrganizerName = invoice.OrganizerName

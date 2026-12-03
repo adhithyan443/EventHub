@@ -11,6 +11,7 @@ import (
 
 	"github.com/adhithyan443/EventHub/backend/internal/domain"
 	domainfinance "github.com/adhithyan443/EventHub/backend/internal/domain/finance"
+	appLogger "github.com/adhithyan443/EventHub/backend/internal/logger"
 	bookingusecase "github.com/adhithyan443/EventHub/backend/internal/usecase/booking"
 	"github.com/adhithyan443/EventHub/backend/internal/usecase/refund"
 	"github.com/google/uuid"
@@ -25,6 +26,8 @@ type PaymentUsecase struct {
 	dispatchTracker    domain.DispatchTracker
 	provider           PaymentProvider
 	logger             *slog.Logger
+	appLocation        *time.Location
+	nowFunc            func() time.Time
 }
 
 func NewPaymentUsecase(
@@ -46,16 +49,40 @@ func NewPaymentUsecase(
 	if provider == nil {
 		return nil, errors.New("provider cannot be nil")
 	}
-	if logger == nil {
-		logger = slog.Default()
-	}
+	defaultLoc, _ := domain.LoadEventLocation("")
 	return &PaymentUsecase{
 		transactionManager: transactionManager,
 		bookingUsecase:     bookingUsecase,
 		financeUsecase:     financeUsecase,
 		provider:           provider,
-		logger:             logger,
+		logger:             appLogger.WithContextRequestID(logger),
+		appLocation:        defaultLoc,
 	}, nil
+}
+
+func (u *PaymentUsecase) SetAppLocation(loc *time.Location) {
+	if loc != nil {
+		u.appLocation = loc
+	}
+}
+
+func (u *PaymentUsecase) SetNowFunc(fn func() time.Time) {
+	u.nowFunc = fn
+}
+
+func (u *PaymentUsecase) appLoc() *time.Location {
+	if u.appLocation != nil {
+		return u.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
+}
+
+func (u *PaymentUsecase) now() time.Time {
+	if u.nowFunc != nil {
+		return u.nowFunc().In(u.appLoc())
+	}
+	return time.Now().In(u.appLoc())
 }
 
 func (u *PaymentUsecase) SetRefundProcessor(processor refund.RefundProcessor) {
@@ -66,26 +93,26 @@ func (u *PaymentUsecase) SetDispatchTracker(tracker domain.DispatchTracker) {
 	u.dispatchTracker = tracker
 }
 
-func (u *PaymentUsecase) dispatchBackgroundRefund(refundID uuid.UUID) {
+func (u *PaymentUsecase) dispatchBackgroundRefund(ctx context.Context, refundID uuid.UUID) {
 	if refundID == uuid.Nil || u.refundProcessor == nil {
 		return
 	}
 	if u.dispatchTracker != nil {
 		if !u.dispatchTracker.TryAdd() {
-			u.logger.Warn("background_refund_dispatch_rejected_shutdown_active",
+			u.logger.WarnContext(ctx, "background_refund_dispatch_rejected_shutdown_active",
 				slog.String("refund_id", refundID.String()),
 			)
 			return
 		}
 	}
-	bgCtx := context.WithoutCancel(context.Background())
+	bgCtx := context.WithoutCancel(ctx)
 	go func(refID uuid.UUID) {
 		if u.dispatchTracker != nil {
 			defer u.dispatchTracker.Done()
 		}
 		_, err := u.refundProcessor.ProcessPendingRefund(bgCtx, refID)
 		if err != nil {
-			u.logger.Error("async_payment_cancellation_refund_failed",
+			u.logger.ErrorContext(bgCtx, "async_payment_cancellation_refund_failed",
 				slog.String("refund_id", refID.String()),
 				slog.Any("error", err),
 			)
@@ -238,12 +265,7 @@ func (u *PaymentUsecase) CreatePayment(
 		},
 	)
 	if err != nil {
-		u.logger.ErrorContext(
-			ctx,
-			"failed to prepare booking for payment",
-			slog.String("checkout_id", req.CheckoutID.String()),
-			slog.Any("error", err),
-		)
+		// BookingUsecase.CreateBooking already emits a single structured WARN or ERROR log.
 		return nil, err
 	}
 
@@ -331,13 +353,23 @@ func (u *PaymentUsecase) CreatePayment(
 		},
 	)
 	if err != nil {
-		u.logger.ErrorContext(
-			ctx,
-			"failed to prepare payment attempt",
-			slog.String("checkout_id", req.CheckoutID.String()),
-			slog.String("booking_id", booking.ID.String()),
-			slog.Any("error", err),
-		)
+		if isExpectedPaymentRejection(err) {
+			u.logger.WarnContext(
+				ctx,
+				"payment attempt preparation rejected",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("booking_id", booking.ID.String()),
+				slog.Any("error", err),
+			)
+		} else {
+			u.logger.ErrorContext(
+				ctx,
+				"failed to prepare payment attempt",
+				slog.String("checkout_id", req.CheckoutID.String()),
+				slog.String("booking_id", booking.ID.String()),
+				slog.Any("error", err),
+			)
+		}
 		return nil, err
 	}
 
@@ -700,7 +732,7 @@ func (u *PaymentUsecase) VerifyPayment(
 					}
 
 					// Self-heal: generate receipt snapshot
-					inv, healErr := u.createReceiptSnapshot(ctx, tx, confirmedBooking, payment, time.Now())
+					inv, healErr := u.createReceiptSnapshot(ctx, tx, confirmedBooking, payment, u.now())
 					if healErr != nil {
 						u.logger.ErrorContext(ctx, "failed to self-heal missing receipt snapshot on idempotent verification",
 							slog.String("booking_id", bookingID.String()),
@@ -763,7 +795,7 @@ func (u *PaymentUsecase) VerifyPayment(
 	}
 
 	// Step 4: Lock the payment row and atomically finalize the booking.
-	now := time.Now()
+	now := u.now()
 	var isRefundRequired bool
 	var newRefundID uuid.UUID
 
@@ -963,7 +995,7 @@ func (u *PaymentUsecase) VerifyPayment(
 
 	if isRefundRequired {
 		if newRefundID != uuid.Nil {
-			u.dispatchBackgroundRefund(newRefundID)
+			u.dispatchBackgroundRefund(ctx, newRefundID)
 		}
 		u.logger.WarnContext(
 			ctx,
@@ -1393,9 +1425,11 @@ func (u *PaymentUsecase) validateCheckout(
 		return nil, nil, err
 	}
 
+	now := u.now()
+
 	if checkout.UserID != userID ||
 		checkout.Status != domain.CheckoutStatusActive ||
-		!time.Now().Before(checkout.ExpiresAt) {
+		!now.Before(checkout.ExpiresAt) {
 		return nil, nil, domain.ErrCheckoutNotPayable
 	}
 
@@ -1407,22 +1441,42 @@ func (u *PaymentUsecase) validateCheckout(
 
 	if reservation.UserID != userID ||
 		reservation.Status != domain.ReservationStatusActive ||
-		!time.Now().Before(reservation.ExpiresAt) {
+		!now.Before(reservation.ExpiresAt) {
 		return nil, nil, domain.ErrCheckoutNotPayable
 	}
 
-	if tx.EventRepository() != nil {
-		event, evErr := tx.EventRepository().FindByID(reservation.EventID)
-		if evErr == nil {
-			if event.Status != domain.EventStatusPublished {
-				return nil, nil, domain.ErrCheckoutNotPayable
-			}
-		} else if !errors.Is(evErr, domain.ErrEventNotFound) {
-			return nil, nil, evErr
+	if purchaseErr := domain.ValidateEventPurchaseByRepositories(
+		tx.EventRepository(),
+		tx.EventScheduleRepository(),
+		tx.EventSettingRepository(),
+		reservation.EventID,
+		now,
+		u.appLoc(),
+	); purchaseErr != nil {
+		if errors.Is(purchaseErr, domain.ErrInvalidReservationRequest) ||
+			errors.Is(purchaseErr, domain.ErrEventNotPublic) ||
+			errors.Is(purchaseErr, domain.ErrEventNotFound) {
+			return nil, nil, errors.Join(domain.ErrCheckoutNotPayable, purchaseErr)
 		}
+		return nil, nil, purchaseErr
 	}
 
 	return checkout, reservation, nil
+}
+
+func isExpectedPaymentRejection(err error) bool {
+	return errors.Is(err, domain.ErrInvalidReservationRequest) ||
+		errors.Is(err, domain.ErrEventNotPublic) ||
+		errors.Is(err, domain.ErrEventNotFound) ||
+		errors.Is(err, domain.ErrCheckoutNotFound) ||
+		errors.Is(err, domain.ErrSeatReservationNotFound) ||
+		errors.Is(err, domain.ErrBookingNotFound) ||
+		errors.Is(err, domain.ErrCheckoutNotPayable) ||
+		errors.Is(err, domain.ErrPaymentAlreadyComplete) ||
+		errors.Is(err, domain.ErrPaymentRefundPending) ||
+		errors.Is(err, domain.ErrPaymentRefundRequired) ||
+		errors.Is(err, domain.ErrPaymentAmountMismatch) ||
+		errors.Is(err, domain.ErrReservationExpired)
 }
 
 func (u *PaymentUsecase) updatePayment(
@@ -1563,7 +1617,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 									if bErr != nil {
 										return bErr
 									}
-									if _, healErr := u.createReceiptSnapshot(ctx, tx, booking, payment, time.Now()); healErr != nil {
+									if _, healErr := u.createReceiptSnapshot(ctx, tx, booking, payment, u.now()); healErr != nil {
 										return healErr
 									}
 								} else {
@@ -1624,7 +1678,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 					if booking.Status == domain.BookingStatusConfirmed {
 						// Secondary captured payment for an already confirmed booking.
 						// Safely flag refund without canceling the confirmed booking or issuing duplicate tickets.
-						now := time.Now()
+						now := u.now()
 						if err := tx.PaymentRepository().MarkRefundRequired(
 							ctx,
 							payment.ID,
@@ -1652,7 +1706,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 					}
 
 					if booking.Status == domain.BookingStatusCancelled || isEventCancelled {
-						now := time.Now()
+						now := u.now()
 						refID, err := u.handleCancelledBookingPayment(
 							ctx,
 							tx,
@@ -1680,7 +1734,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 						return domain.ErrInvalidPayment
 					}
 
-					now := time.Now()
+					now := u.now()
 
 					isRefundRequired, err := u.finalizeBookingPayment(
 						ctx,
@@ -1789,7 +1843,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 		}
 
 		if newRefundID != uuid.Nil {
-			u.dispatchBackgroundRefund(newRefundID)
+			u.dispatchBackgroundRefund(ctx, newRefundID)
 		}
 
 		return nil
@@ -1870,7 +1924,7 @@ func (u *PaymentUsecase) ProcessRazorpayWebhook(
 					return domain.ErrInvalidPayment
 				}
 
-				now := time.Now()
+				now := u.now()
 
 				switch payload.Event {
 				case "refund.processed":

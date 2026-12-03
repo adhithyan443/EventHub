@@ -14,19 +14,42 @@ import (
 )
 
 type adminDashboardRepository struct {
-	db     *gorm.DB
-	logger *slog.Logger
+	db          *gorm.DB
+	logger      *slog.Logger
+	appLocation *time.Location
 }
 
 // NewAdminDashboardRepository constructs a new PostgreSQL-backed AdminDashboardRepository.
 func NewAdminDashboardRepository(db *gorm.DB, logger *slog.Logger) domain.AdminDashboardRepository {
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return NewAdminDashboardRepositoryWithLocation(db, logger, defaultLoc)
+}
+
+// NewAdminDashboardRepositoryWithLocation constructs an AdminDashboardRepository configured with appLocation.
+func NewAdminDashboardRepositoryWithLocation(
+	db *gorm.DB,
+	logger *slog.Logger,
+	appLocation *time.Location,
+) domain.AdminDashboardRepository {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &adminDashboardRepository{
-		db:     db,
-		logger: logger,
+	if appLocation == nil {
+		appLocation, _ = domain.LoadEventLocation("")
 	}
+	return &adminDashboardRepository{
+		db:          db,
+		logger:      logger,
+		appLocation: appLocation,
+	}
+}
+
+func (r *adminDashboardRepository) appLoc() *time.Location {
+	if r.appLocation != nil {
+		return r.appLocation
+	}
+	defaultLoc, _ := domain.LoadEventLocation("")
+	return defaultLoc
 }
 
 type platformOverviewRow struct {
@@ -39,21 +62,21 @@ type platformOverviewRow struct {
 }
 
 func (r *adminDashboardRepository) GetPlatformOverview(ctx context.Context) (*domain.AdminPlatformOverview, error) {
-	const queryStr = `
+	nowWall := formatWallClockTimestamp(time.Now(), r.appLoc())
+	queryStr := fmt.Sprintf(`
 		SELECT
 			(SELECT COUNT(*) FROM users) AS total_users,
 			(SELECT COUNT(*) FROM organizers) AS total_organizers,
 			(SELECT COUNT(*) FROM events) AS total_events,
-			(SELECT COUNT(*) FROM events WHERE status IN ('PUBLISHED', 'ONGOING')) AS active_events,
+			(SELECT COUNT(*) FROM events AS e LEFT JOIN event_schedules AS es ON es.event_id = e.id WHERE %s) AS active_events,
 			(SELECT COUNT(*) FROM bookings) AS total_bookings,
-			(SELECT COALESCE(SUM(bi.quantity), 0) 
-			 FROM booking_items bi 
-			 JOIN bookings b ON b.id = bi.booking_id 
-			 WHERE b.status = 'CONFIRMED') AS tickets_sold
-	`
+			(SELECT COALESCE(SUM(%s), 0)
+			 FROM bookings b
+			 WHERE b.deleted_at IS NULL) AS tickets_sold
+	`, activePublishedEventsConditionSQL, authoritativeActiveTicketsForBookingExprSQL)
 
 	var row platformOverviewRow
-	if err := r.db.WithContext(ctx).Raw(queryStr).Scan(&row).Error; err != nil {
+	if err := r.db.WithContext(ctx).Raw(queryStr, nowWall).Scan(&row).Error; err != nil {
 		r.logger.ErrorContext(ctx, "failed to query admin platform overview", slog.Any("error", err))
 		return nil, fmt.Errorf("failed to query platform overview: %w", err)
 	}
@@ -327,13 +350,12 @@ func (r *adminDashboardRepository) GetTrends(
 	// 3. Booking Trends
 	var bookingRows []trendPeriodBookings
 	bookingErr := r.db.WithContext(ctx).Table("bookings AS b").
-		Select(`
+		Select(fmt.Sprintf(`
 			TO_CHAR(DATE_TRUNC('month', b.created_at), 'YYYY-MM') AS period,
 			COUNT(b.id) AS booking_count,
-			COALESCE(SUM(CASE WHEN b.status = 'CONFIRMED' THEN (
-				SELECT COALESCE(SUM(bi.quantity), 0) FROM booking_items bi WHERE bi.booking_id = b.id
-			) ELSE 0 END), 0) AS tickets_sold
-		`).
+			COALESCE(SUM(%s), 0) AS tickets_sold
+		`, authoritativeActiveTicketsForBookingExprSQL)).
+		Where("b.deleted_at IS NULL").
 		Where("b.created_at >= ? AND b.created_at <= ?", *fromUTC, *toUTC).
 		Group("DATE_TRUNC('month', b.created_at)").
 		Order("period ASC").

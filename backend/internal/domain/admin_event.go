@@ -30,8 +30,9 @@ type AdminEventListItem struct {
 	Language       string `json:"language"`
 	AgeRestriction int    `json:"age_restriction"`
 
-	Visibility string `json:"visibility"`
-	Status     string `json:"status"`
+	Visibility      string `json:"visibility"`
+	Status          string `json:"status"`
+	LifecycleStatus string `json:"lifecycle_status"`
 
 	SeatLayoutType string `json:"seat_layout_type"`
 
@@ -63,6 +64,9 @@ type AdminEventStatusCounts struct {
 	Published int64 `json:"published"`
 	Draft     int64 `json:"draft"`
 	Cancelled int64 `json:"cancelled"`
+	Upcoming  int64 `json:"upcoming"`
+	Ongoing   int64 `json:"ongoing"`
+	Completed int64 `json:"completed"`
 }
 
 type AdminEventList struct {
@@ -74,11 +78,16 @@ type AdminEventList struct {
 }
 
 type AdminEventBookingStats struct {
-	TotalBookings     int64           `json:"total_bookings"`
-	ConfirmedBookings int64           `json:"confirmed_bookings"`
-	CancelledBookings int64           `json:"cancelled_bookings"`
-	TicketsSold       int64           `json:"tickets_sold"`
-	TotalRevenue      decimal.Decimal `json:"total_revenue"`
+	TotalBookings             int64           `json:"total_bookings"`
+	ConfirmedBookings         int64           `json:"confirmed_bookings"`
+	CancelledBookings         int64           `json:"cancelled_bookings"`
+	TicketsSold               int64           `json:"tickets_sold"`
+	TotalRevenue              decimal.Decimal `json:"total_revenue"`
+	GrossCapturedRevenue      decimal.Decimal `json:"gross_captured_revenue"`
+	TotalRefundedAmount       decimal.Decimal `json:"total_refunded_amount"`
+	NetCapturedRevenue        decimal.Decimal `json:"net_captured_revenue"`
+	ExceptionalCapturedAmount decimal.Decimal `json:"exceptional_captured_amount"`
+	ExceptionalRefundedAmount decimal.Decimal `json:"exceptional_refunded_amount"`
 }
 
 type AdminEventOrganizerDetails struct {
@@ -97,6 +106,7 @@ type AdminEventOrganizerDetails struct {
 
 type AdminEventDetails struct {
 	Event               *Event                      `json:"event"`
+	LifecycleStatus     string                      `json:"lifecycle_status"`
 	Organizer           *AdminEventOrganizerDetails `json:"organizer"`
 	Category            *Category                   `json:"category"`
 	Schedule            *EventSchedule              `json:"schedule"`

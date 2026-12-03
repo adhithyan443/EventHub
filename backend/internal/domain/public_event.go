@@ -19,10 +19,11 @@ type PublicEvent struct {
 	BannerURL      string
 	BannerImageURL string
 	Language       string
-	AgeRestriction int
-	Visibility     string
-	Status         string
-	EventDate      time.Time
+	AgeRestriction  int
+	Visibility      string
+	Status          string
+	LifecycleStatus string
+	EventDate       time.Time
 	StartTime      *string
 	EndTime        *string
 	IsAllDay       bool
@@ -60,6 +61,8 @@ type PublicEventDetails struct {
 	Rules               string                         `json:"rules,omitempty"`
 	AttendeeInformation string                         `json:"attendee_information,omitempty"`
 	Status              string                         `json:"status"`
+	LifecycleStatus     string                         `json:"lifecycle_status,omitempty"`
+	SalesStatus         string                         `json:"sales_status,omitempty"`
 	Visibility          string                         `json:"visibility"`
 	CreatedAt           time.Time                      `json:"created_at"`
 	Schedule            PublicEventDetailsSchedule     `json:"schedule"`

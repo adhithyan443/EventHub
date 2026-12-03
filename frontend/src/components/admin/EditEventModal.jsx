@@ -1,35 +1,20 @@
 import { useState, useEffect } from "react";
-import { updateAdminEvent, getCategories } from "../../api/adminEventApi";
+import {
+  updateAdminEvent,
+  getCategories,
+  getAdminEventById,
+} from "../../api/adminEventApi";
+import {
+  MAX_RULES_LENGTH,
+  buildAdminEventInitialFormData,
+  buildAdminUpdateEventPayload,
+  isValidPartialRefundPercentage,
+  synchronizeAdminCancellationFields,
+  validateAdminCancellationForm,
+  validateAttendeeInformation,
+  validateEventRules,
+} from "../../utils/eventValidation";
 import notify from "../../utils/toast";
-
-const buildInitialFormData = (ev) => ({
-  title: ev?.title || "",
-  description: ev?.description || "",
-  banner_url: ev?.banner_url || "",
-  language: ev?.language || "English",
-  age_restriction: ev?.age_restriction || 0,
-  highlights: ev?.highlights || "",
-  rules: ev?.rules || "",
-  attendee_information: ev?.attendee_information || "",
-
-  contact_name: ev?.contact?.name || ev?.contact_name || "",
-  contact_phone: ev?.contact?.phone || ev?.contact_phone || "",
-  contact_email: ev?.contact?.email || ev?.contact_email || "",
-
-  // Draft-only structural fields
-  category_id: ev?.category_id || "",
-  event_type: ev?.event_type || "PHYSICAL",
-  online_url: ev?.online_url || "",
-  event_date: ev?.event_date ? String(ev.event_date).split("T")[0] : "",
-  start_time: ev?.start_time ? String(ev.start_time).substring(11, 16) : "",
-  end_time: ev?.end_time ? String(ev.end_time).substring(11, 16) : "",
-  is_all_day: Boolean(ev?.is_all_day),
-  booking_limit_per_user: ev?.booking_limit_per_user || 10,
-  cancellation_allowed: ev?.cancellation_allowed !== false,
-  cancellation_deadline_hours: ev?.cancellation_deadline_hours || 24,
-  refund_policy: ev?.refund_policy || "PARTIAL",
-  refund_percentage: ev?.refund_percentage || 80,
-});
 
 export default function EditEventModal({
   event,
@@ -39,19 +24,39 @@ export default function EditEventModal({
 }) {
   const [categories, setCategories] = useState([]);
   const [submitting, setSubmitting] = useState(false);
+  const [loadingDetails, setLoadingDetails] = useState(false);
   const [error, setError] = useState("");
 
   const isPublished = event?.status?.toUpperCase() === "PUBLISHED";
   const isDraft = event?.status?.toUpperCase() === "DRAFT";
 
-  // Form State
-  const [formData, setFormData] = useState(() => buildInitialFormData(event));
+  // Form State initialized strictly from actual event data (no fake cancellation defaults)
+  const [initialFormData, setInitialFormData] = useState(() =>
+    buildAdminEventInitialFormData(event)
+  );
+  const [formData, setFormData] = useState(() =>
+    buildAdminEventInitialFormData(event)
+  );
+  const [lastValidPartialPct, setLastValidPartialPct] = useState(() =>
+    initialFormData.refund_policy === "PARTIAL" &&
+    isValidPartialRefundPercentage(initialFormData.refund_percentage)
+      ? Number(initialFormData.refund_percentage)
+      : null
+  );
   const [prevEventId, setPrevEventId] = useState(event?.id);
 
   // Sync state when event prop changes without calling setState inside an effect
   if (event?.id !== prevEventId) {
+    const nextInitial = buildAdminEventInitialFormData(event);
     setPrevEventId(event?.id);
-    setFormData(buildInitialFormData(event));
+    setInitialFormData(nextInitial);
+    setFormData(nextInitial);
+    setLastValidPartialPct(
+      nextInitial.refund_policy === "PARTIAL" &&
+        isValidPartialRefundPercentage(nextInitial.refund_percentage)
+        ? Number(nextInitial.refund_percentage)
+        : null
+    );
     setError("");
   }
 
@@ -81,15 +86,109 @@ export default function EditEventModal({
     };
   }, []);
 
+  // Hydrate full event details (cancellation, setting, descriptive notes, contact) when opened from list/drawer summary
+  useEffect(() => {
+    if (!isOpen || !event?.id) return;
+
+    const hasCancellationOnProp =
+      Boolean(event?.cancellation || event?.Cancellation) ||
+      event?.cancellation_allowed !== undefined ||
+      event?.CancellationAllowed !== undefined;
+    const hasDescriptiveOnProp =
+      event?.Rules !== undefined ||
+      event?.rules !== undefined ||
+      event?.AttendeeInformation !== undefined ||
+      event?.attendee_information !== undefined;
+
+    if (hasCancellationOnProp && hasDescriptiveOnProp) return;
+
+    let cancelled = false;
+
+    async function loadDetails() {
+      setLoadingDetails(true);
+      try {
+        const res = await getAdminEventById(event.id);
+        if (cancelled || !res?.data) return;
+        const hydrated = buildAdminEventInitialFormData(event, res.data);
+        setInitialFormData(hydrated);
+        setFormData(hydrated);
+        setLastValidPartialPct(
+          hydrated.refund_policy === "PARTIAL" &&
+            isValidPartialRefundPercentage(hydrated.refund_percentage)
+            ? Number(hydrated.refund_percentage)
+            : null
+        );
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Failed to load full admin event details:", err);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingDetails(false);
+        }
+      }
+    }
+
+    loadDetails();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, event]);
+
   if (!isOpen || !event) return null;
 
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
+    setError("");
     setFormData((prev) => ({
       ...prev,
       [name]: type === "checkbox" ? checked : value,
     }));
   };
+
+  const handleCancellationChange = (updates) => {
+    setError("");
+    const currentValidPartial =
+      formData.refund_policy === "PARTIAL" &&
+      isValidPartialRefundPercentage(formData.refund_percentage)
+        ? Number(formData.refund_percentage)
+        : lastValidPartialPct;
+
+    const next = synchronizeAdminCancellationFields(
+      formData,
+      updates,
+      currentValidPartial
+    );
+
+    const hasExplicitPct =
+      Object.prototype.hasOwnProperty.call(updates || {}, "refundPercentage") ||
+      Object.prototype.hasOwnProperty.call(updates || {}, "refund_percentage");
+    if (next.cancellation_allowed && next.refund_policy === "PARTIAL") {
+      if (isValidPartialRefundPercentage(next.refund_percentage)) {
+        setLastValidPartialPct(Number(next.refund_percentage));
+      } else if (hasExplicitPct) {
+        setLastValidPartialPct(null);
+      }
+    }
+
+    setFormData(next);
+  };
+
+  const cancellationChanged =
+    formData.hasCancellationData &&
+    (formData.cancellation_allowed !== initialFormData.cancellation_allowed ||
+      String(formData.cancellation_deadline_hours ?? "") !==
+        String(initialFormData.cancellation_deadline_hours ?? "") ||
+      String(formData.refund_policy || "").trim().toUpperCase() !==
+        String(initialFormData.refund_policy || "").trim().toUpperCase() ||
+      String(formData.refund_percentage ?? "") !==
+        String(initialFormData.refund_percentage ?? ""));
+
+  const cancellationValidationError =
+    isDraft && cancellationChanged
+      ? validateAdminCancellationForm(formData)
+      : null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -98,48 +197,35 @@ export default function EditEventModal({
       return;
     }
 
+    const rulesErr = validateEventRules(formData.rules);
+    if (rulesErr) {
+      setError(rulesErr);
+      return;
+    }
+
+    const attendeeInfoErr = validateAttendeeInformation(
+      formData.attendee_information
+    );
+    if (attendeeInfoErr) {
+      setError(attendeeInfoErr);
+      return;
+    }
+
+    if (isDraft && cancellationChanged) {
+      const cErr = validateAdminCancellationForm(formData);
+      if (cErr) {
+        setError(cErr);
+        return;
+      }
+    }
+
     try {
       setSubmitting(true);
       setError("");
 
-      const payload = {
-        title: formData.title.trim(),
-        description: formData.description.trim(),
-        banner_url: formData.banner_url.trim(),
-        language: formData.language,
-        age_restriction: parseInt(formData.age_restriction, 10) || 0,
-        highlights: formData.highlights.trim(),
-        rules: formData.rules.trim(),
-        attendee_information: formData.attendee_information.trim(),
-        contact_name: formData.contact_name.trim(),
-        contact_phone: formData.contact_phone.trim(),
-        contact_email: formData.contact_email.trim(),
-      };
-
-      // Only include structural fields for DRAFT events
-      if (isDraft) {
-        if (formData.category_id) {
-          payload.category_id = formData.category_id;
-        }
-        if (formData.event_type) {
-          payload.event_type = formData.event_type;
-        }
-        if (formData.online_url) {
-          payload.online_url = formData.online_url;
-        }
-        if (formData.event_date) {
-          const dateObj = new Date(formData.event_date);
-          payload.event_date = dateObj.toISOString();
-        }
-        payload.is_all_day = formData.is_all_day;
-        if (formData.booking_limit_per_user) {
-          payload.booking_limit_per_user = parseInt(formData.booking_limit_per_user, 10);
-        }
-        payload.cancellation_allowed = formData.cancellation_allowed;
-        payload.cancellation_deadline_hours = parseInt(formData.cancellation_deadline_hours, 10);
-        payload.refund_policy = formData.refund_policy;
-        payload.refund_percentage = parseInt(formData.refund_percentage, 10);
-      }
+      const payload = buildAdminUpdateEventPayload(formData, initialFormData, {
+        isDraft,
+      });
 
       const res = await updateAdminEvent(event.id, payload);
       notify.success("Event updated successfully");
@@ -286,14 +372,34 @@ export default function EditEventModal({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#141b2b] mb-1">
-                Rules & Guidelines
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-[#141b2b]">
+                  Rules & Guidelines
+                </label>
+                <span className="text-[11px] text-[#565e74]">
+                  {(formData.rules?.length || 0)}/{MAX_RULES_LENGTH}
+                </span>
+              </div>
               <textarea
                 name="rules"
                 rows="2"
+                maxLength={MAX_RULES_LENGTH}
                 value={formData.rules}
                 onChange={handleChange}
+                className="w-full text-xs px-3 py-2 border border-[#bcc9c6] rounded-lg focus:outline-none focus:border-[#141b2b]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#141b2b] mb-1">
+                Attendee Information
+              </label>
+              <textarea
+                name="attendee_information"
+                rows="2"
+                value={formData.attendee_information}
+                onChange={handleChange}
+                placeholder="Arrival instructions, gate entry notes, or what attendees should bring..."
                 className="w-full text-xs px-3 py-2 border border-[#bcc9c6] rounded-lg focus:outline-none focus:border-[#141b2b]"
               />
             </div>
@@ -426,6 +532,129 @@ export default function EditEventModal({
                     className="w-full text-xs px-3 py-2 border border-[#bcc9c6] rounded-lg focus:outline-none focus:border-[#141b2b]"
                   />
                 </div>
+              </div>
+
+              {/* Cancellation Settings (Draft Only) */}
+              <div className="pt-3 border-t border-[#dce2f7] space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#141b2b]">
+                    Cancellation & Refund Settings
+                  </span>
+                  {loadingDetails && (
+                    <span className="text-[11px] text-[#3d4947]">
+                      Loading saved policy...
+                    </span>
+                  )}
+                </div>
+
+                {formData.hasCancellationData ? (
+                  <div className="space-y-3 bg-[#f9f9ff] border border-[#dce2f7] rounded-xl p-3">
+                    <label className="flex items-center gap-2 text-xs font-medium text-[#141b2b] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(formData.cancellation_allowed)}
+                        onChange={(e) =>
+                          handleCancellationChange({
+                            allowCancellation: e.target.checked,
+                          })
+                        }
+                        className="rounded border-[#bcc9c6] text-[#00685f] focus:ring-[#00685f]"
+                      />
+                      <span>Allow customers to cancel tickets</span>
+                    </label>
+
+                    {formData.cancellation_allowed ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#3d4947] mb-1">
+                            Deadline (hours) *
+                          </label>
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={formData.cancellation_deadline_hours}
+                            onChange={(e) =>
+                              handleCancellationChange({
+                                cancellation_deadline_hours: e.target.value,
+                              })
+                            }
+                            placeholder="e.g. 24"
+                            className="w-full text-xs px-2.5 py-1.5 border border-[#bcc9c6] rounded-lg bg-white focus:outline-none focus:border-[#141b2b]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#3d4947] mb-1">
+                            Refund Policy *
+                          </label>
+                          <select
+                            value={formData.refund_policy}
+                            onChange={(e) =>
+                              handleCancellationChange({
+                                refundPolicy: e.target.value,
+                              })
+                            }
+                            className="w-full text-xs px-2.5 py-1.5 border border-[#bcc9c6] rounded-lg bg-white focus:outline-none focus:border-[#141b2b]"
+                          >
+                            <option value="" disabled>
+                              Select policy
+                            </option>
+                            <option value="FULL">Full (100%)</option>
+                            <option value="PARTIAL">Partial (1–99%)</option>
+                            <option value="NO_REFUND">No Refund (0%)</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#3d4947] mb-1">
+                            Refund % {formData.refund_policy === "PARTIAL" ? "*" : ""}
+                          </label>
+                          {formData.refund_policy === "PARTIAL" ? (
+                            <input
+                              type="number"
+                              min="1"
+                              max="99"
+                              step="1"
+                              placeholder="1-99"
+                              value={formData.refund_percentage}
+                              onChange={(e) =>
+                                handleCancellationChange({
+                                  refundPercentage: e.target.value,
+                                })
+                              }
+                              className="w-full text-xs px-2.5 py-1.5 border border-[#bcc9c6] rounded-lg bg-white focus:outline-none focus:border-[#141b2b]"
+                            />
+                          ) : (
+                            <div className="text-xs px-2.5 py-1.5 rounded-lg bg-[#eef0fb] text-[#141b2b] font-semibold">
+                              {formData.refund_policy === "FULL"
+                                ? "100%"
+                                : formData.refund_policy === "NO_REFUND"
+                                ? "0%"
+                                : "—"}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#3d4947]">
+                        Cancellation disabled — normalized to No Refund (0%, 0h deadline).
+                      </p>
+                    )}
+
+                    {cancellationValidationError && (
+                      <p className="text-xs font-medium text-[#ba1a1a]">
+                        {cancellationValidationError}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#3d4947]">
+                    {loadingDetails
+                      ? "Loading cancellation configuration..."
+                      : "Existing cancellation settings will remain unchanged unless loaded."}
+                  </p>
+                )}
               </div>
             </div>
           ) : (

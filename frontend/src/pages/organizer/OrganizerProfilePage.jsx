@@ -1,10 +1,12 @@
 import { useState } from "react";
 import useOrganizerStore from "../../store/organizerStore";
 import UnifiedProfileCard from "../../components/profile/UnifiedProfileCard";
+import EditOrganizerProfileModal from "../../components/organizer/EditOrganizerProfileModal";
 
 export default function OrganizerProfilePage() {
   const [activeTab, setActiveTab] = useState("organization");
   const [logoError, setLogoError] = useState(false);
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
 
   const profile = useOrganizerStore((state) => state.profile);
   const isProfileLoading = useOrganizerStore((state) => state.isProfileLoading);
@@ -117,7 +119,7 @@ export default function OrganizerProfilePage() {
               </span>
             </div>
             <p className="text-sm text-[#565e74] mt-0.5">
-              {profile?.businessType || "-"} Account
+              {profile?.business_type || profile?.businessType || "-"} Account
             </p>
             <p className="text-xs text-[#00685f] font-medium mt-1">
               Verified Organizer
@@ -125,10 +127,11 @@ export default function OrganizerProfilePage() {
           </div>
         </div>
 
-        {/* Edit Profile Button (Presentational / UI-Only) */}
+        {/* Edit Profile Button */}
         <div className="shrink-0 pt-2 sm:pt-0">
           <button
             type="button"
+            onClick={() => setIsEditModalOpen(true)}
             className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-[#bcc9c6]/80 hover:border-[#00685f] bg-white hover:bg-[#00685f]/5 text-sm font-semibold text-[#141b2b] hover:text-[#00685f] transition-all cursor-pointer shadow-xs"
           >
             <svg
@@ -356,7 +359,7 @@ export default function OrganizerProfilePage() {
                   PAN
                 </span>
                 <span className="text-[#141b2b] font-semibold font-mono tracking-wider break-words sm:text-right">
-                  {profile?.verification_pan || "-"}
+                  {profile?.verification_pan || "Verified on File"}
                 </span>
               </div>
 
@@ -365,7 +368,7 @@ export default function OrganizerProfilePage() {
                   GST
                 </span>
                 <span className="text-[#141b2b] font-semibold font-mono tracking-wider break-words sm:text-right">
-                  {profile?.verification_gst  || "-"}
+                  {profile?.verification_gst || "Verified on File"}
                 </span>
               </div>
 
@@ -451,6 +454,12 @@ export default function OrganizerProfilePage() {
       </section>
         </>
       )}
+
+      {/* Edit Organization Profile Modal */}
+      <EditOrganizerProfileModal
+        isOpen={isEditModalOpen}
+        onClose={() => setIsEditModalOpen(false)}
+      />
     </div>
   );
 }

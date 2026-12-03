@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import StatusBadge from "./StatusBadge";
 import { formatCurrency } from "../../../utils/formatters";
+import { getEffectiveEventStatus } from "../../../utils/eventLifecycle";
 import {
   getOrganizerEventCancellationPreview,
   cancelOrganizerEvent,
@@ -12,6 +13,7 @@ export default function CancelEventModal({
   onClose,
   eventId,
   eventTitle = "",
+  eventStatus = "",
   onSuccess,
 }) {
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -273,7 +275,14 @@ export default function CancelEventModal({
 
                 <div className="shrink-0 self-start sm:self-auto">
                   <StatusBadge
-                    status={previewData?.event?.status || "PUBLISHED"}
+                    status={
+                      previewData?.event?.lifecycle_status
+                        ? getEffectiveEventStatus(previewData.event)
+                        : previewData?.event?.status &&
+                          previewData.event.status !== "PUBLISHED"
+                        ? previewData.event.status
+                        : eventStatus || previewData?.event?.status || "PUBLISHED"
+                    }
                   />
                 </div>
               </div>
