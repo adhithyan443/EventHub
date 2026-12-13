@@ -1,0 +1,40 @@
+name: Backend CI
+
+on:
+    push:
+        branches:
+            - develop
+            - main
+
+    pull_request:
+        branches:
+            - develop
+            - main
+
+jobs:
+    test:
+        name: Run Backend Tests
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v4
+
+            - name: Set up Go
+              uses: actions/setup-go@v5
+              with:
+                  go-version-file: backend/go.mod
+                  cache: true
+                  cache-dependency-path: backend/go.sum
+
+            - name: Download dependencies
+              working-directory: backend
+              run: go mod download
+
+            - name: Run go vet
+              working-directory: backend
+              run: go vet ./...
+
+            - name: Run tests
+              working-directory: backend
+              run: go test -count=1 -cover ./...
