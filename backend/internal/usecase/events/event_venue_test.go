@@ -1,6 +1,7 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -94,14 +95,241 @@ func validTestVenueInput() VenueInput {
 	}
 }
 
+type venueTestTxManager struct {
+	repos domain.TransactionRepositories
+}
+
+func (m *venueTestTxManager) WithinTransaction(fn func(tx domain.TransactionRepositories) error) error {
+	return fn(m.repos)
+}
+
+type venueTestTxRepos struct {
+	domain.TransactionRepositories
+	organizerRepo    domain.OrganizerRepository
+	eventRepo        domain.EventRepository
+	categoryRepo     domain.CategoryRepository
+	scheduleRepo     domain.EventScheduleRepository
+	settingRepo      domain.EventSettingRepository
+	cancellationRepo domain.EventCancellationRepository
+	contactRepo      domain.EventContactRepository
+	venueRepo        domain.VenueRepository
+	ticketTypeRepo   domain.TicketTypeRepository
+}
+
+func (m *venueTestTxRepos) OrganizerRepository() domain.OrganizerRepository { return m.organizerRepo }
+func (m *venueTestTxRepos) EventRepository() domain.EventRepository         { return m.eventRepo }
+func (m *venueTestTxRepos) CategoryRepository() domain.CategoryRepository   { return m.categoryRepo }
+func (m *venueTestTxRepos) EventScheduleRepository() domain.EventScheduleRepository {
+	return m.scheduleRepo
+}
+func (m *venueTestTxRepos) EventSettingRepository() domain.EventSettingRepository {
+	return m.settingRepo
+}
+func (m *venueTestTxRepos) EventCancellationRepository() domain.EventCancellationRepository {
+	return m.cancellationRepo
+}
+func (m *venueTestTxRepos) EventContactRepository() domain.EventContactRepository {
+	return m.contactRepo
+}
+func (m *venueTestTxRepos) VenueRepository() domain.VenueRepository           { return m.venueRepo }
+func (m *venueTestTxRepos) TicketTypeRepository() domain.TicketTypeRepository { return m.ticketTypeRepo }
+
+type venueTestOrganizerRepo struct {
+	domain.OrganizerRepository
+	org *domain.Organizer
+	err error
+}
+
+func (s *venueTestOrganizerRepo) FindByUserID(userID uuid.UUID) (*domain.Organizer, error) {
+	return s.org, s.err
+}
+
+func (s *venueTestOrganizerRepo) FindByID(id uuid.UUID) (*domain.Organizer, error) {
+	return s.org, s.err
+}
+
+type venueTestEventRepo struct {
+	domain.EventRepository
+	event *domain.Event
+}
+
+func (r *venueTestEventRepo) FindByID(id uuid.UUID) (*domain.Event, error) {
+	return r.event, nil
+}
+
+func (r *venueTestEventRepo) Update(event *domain.Event) error {
+	r.event = event
+	return nil
+}
+
+type venueTestCategoryRepo struct {
+	domain.CategoryRepository
+	cat *domain.Category
+}
+
+func (r *venueTestCategoryRepo) FindByID(id uuid.UUID) (*domain.Category, error) {
+	return r.cat, nil
+}
+
+func (r *venueTestCategoryRepo) FindActive() ([]*domain.Category, error) {
+	return []*domain.Category{r.cat}, nil
+}
+
+type venueTestScheduleRepo struct {
+	domain.EventScheduleRepository
+	schedule *domain.EventSchedule
+}
+
+func (r *venueTestScheduleRepo) FindByEventID(eventID uuid.UUID) (*domain.EventSchedule, error) {
+	return r.schedule, nil
+}
+
+func (r *venueTestScheduleRepo) Update(schedule *domain.EventSchedule) error {
+	r.schedule = schedule
+	return nil
+}
+
+type venueTestSettingRepo struct {
+	domain.EventSettingRepository
+	setting *domain.EventSetting
+}
+
+func (r *venueTestSettingRepo) FindByEventID(eventID uuid.UUID) (*domain.EventSetting, error) {
+	return r.setting, nil
+}
+
+func (r *venueTestSettingRepo) Update(setting *domain.EventSetting) error {
+	r.setting = setting
+	return nil
+}
+
+type venueTestCancellationRepo struct {
+	domain.EventCancellationRepository
+	cancellation *domain.EventCancellation
+}
+
+func (r *venueTestCancellationRepo) FindByEventID(eventID uuid.UUID) (*domain.EventCancellation, error) {
+	return r.cancellation, nil
+}
+
+func (r *venueTestCancellationRepo) Update(c *domain.EventCancellation) error {
+	r.cancellation = c
+	return nil
+}
+
+type venueTestContactRepo struct {
+	domain.EventContactRepository
+	contact *domain.EventContact
+}
+
+func (r *venueTestContactRepo) FindByEventID(eventID uuid.UUID) (*domain.EventContact, error) {
+	return r.contact, nil
+}
+
+func (r *venueTestContactRepo) DeleteByEventID(eventID uuid.UUID) error {
+	r.contact = nil
+	return nil
+}
+
+type venueTestTicketTypeRepo struct {
+	domain.TicketTypeRepository
+	types []*domain.TicketType
+}
+
+func (r *venueTestTicketTypeRepo) FindByEventID(ctx context.Context, eventID uuid.UUID) ([]*domain.TicketType, error) {
+	return r.types, nil
+}
+
+func (r *venueTestTicketTypeRepo) Create(ctx context.Context, tt *domain.TicketType) error {
+	return nil
+}
+
+func (r *venueTestTicketTypeRepo) Update(ctx context.Context, tt *domain.TicketType) error {
+	return nil
+}
+
+func (r *venueTestTicketTypeRepo) Delete(ctx context.Context, id uuid.UUID) error {
+	return nil
+}
+
+func buildVenueTestCreateEventInput(userID, catID uuid.UUID) CreateEventInput {
+	eventDate := time.Date(2027, 6, 15, 0, 0, 0, 0, time.UTC)
+	salesStart := time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC)
+	salesEnd := time.Date(2027, 6, 14, 0, 0, 0, 0, time.UTC)
+	return CreateEventInput{
+		UserID:            userID,
+		CategoryID:        catID,
+		EventType:         domain.EventTypeOnline,
+		OnlineURL:         "https://example.com/stream",
+		Title:             "Refund Validation Event",
+		Description:       "Detailed event description",
+		BannerReader:      bytes.NewReader([]byte("png")),
+		BannerContentType: "image/png",
+		BannerSize:        1024,
+		EventDate:         eventDate,
+		IsAllDay:          true,
+		SalesStartDate:    &salesStart,
+		SalesEndDate:      &salesEnd,
+		SeatLayoutType:    SeatLayoutTypeGeneral,
+		TicketTypes: []TicketTypeInput{
+			{
+				Name:        "Standard Pass",
+				Price:       decimal.NewFromInt(250),
+				Capacity:    50,
+				Description: "General Admission",
+			},
+		},
+		BookingLimitPerUser:       4,
+		CancellationAllowed:       true,
+		CancellationDeadlineHours: 24,
+		RefundPolicy:              domain.RefundPolicyPartial,
+		RefundPercentage:          50,
+		Visibility:                "PUBLIC",
+	}
+}
+
+func buildVenueTestUpdateEventInput(userID, eventID, catID uuid.UUID) UpdateEventInput {
+	eventDate := time.Date(2027, 6, 15, 0, 0, 0, 0, time.UTC)
+	salesStart := time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC)
+	salesEnd := time.Date(2027, 6, 14, 0, 0, 0, 0, time.UTC)
+	return UpdateEventInput{
+		EventID:                   eventID,
+		UserID:                    userID,
+		CategoryID:                catID,
+		EventType:                 domain.EventTypeOnline,
+		OnlineURL:                 "https://example.com/stream",
+		Title:                     "Updated Event",
+		Description:               "Updated description",
+		Visibility:                "PUBLIC",
+		EventDate:                 eventDate,
+		IsAllDay:                  true,
+		SeatLayoutType:            SeatLayoutTypeGeneral,
+		BookingLimitPerUser:       4,
+		SalesStartDate:            &salesStart,
+		SalesEndDate:              &salesEnd,
+		CancellationAllowed:       true,
+		CancellationDeadlineHours: 24,
+		RefundPolicy:              domain.RefundPolicyPartial,
+		RefundPercentage:          50,
+		TicketTypes: []TicketTypeInput{
+			{
+				Name:        "Standard Pass",
+				Price:       decimal.NewFromInt(250),
+				Capacity:    50,
+				Description: "General Admission",
+			},
+		},
+	}
+}
+
 func newVenueTestUsecase(
 	t *testing.T,
 	userID, orgID, eventID, catID uuid.UUID,
 	venueRepo domain.VenueRepository,
-) (*EventUsecase, *writableEventRepo) {
+) (*EventUsecase, *venueTestEventRepo) {
 	t.Helper()
 
-	evRepo := &writableEventRepo{
+	evRepo := &venueTestEventRepo{
 		event: &domain.Event{
 			ID:          eventID,
 			OrganizerID: orgID,
@@ -119,15 +347,15 @@ func newVenueTestUsecase(
 	istLoc, err := domain.LoadEventLocation("Asia/Kolkata")
 	require.NoError(t, err)
 
-	repos := &mockEventDetailsTxRepos{
-		organizerRepo: &stubOrganizerRepo{
+	repos := &venueTestTxRepos{
+		organizerRepo: &venueTestOrganizerRepo{
 			org: &domain.Organizer{ID: orgID, UserID: userID, Status: "ACTIVE"},
 		},
 		eventRepo: evRepo,
-		categoryRepo: &writableCategoryRepo{
+		categoryRepo: &venueTestCategoryRepo{
 			cat: &domain.Category{ID: catID, Name: "Tech", Status: domain.CategoryStatusActive},
 		},
-		scheduleRepo: &writableScheduleRepo{
+		scheduleRepo: &venueTestScheduleRepo{
 			schedule: &domain.EventSchedule{
 				ID:        uuid.New(),
 				EventID:   eventID,
@@ -135,7 +363,7 @@ func newVenueTestUsecase(
 				IsAllDay:  true,
 			},
 		},
-		settingRepo: &writableSettingRepo{
+		settingRepo: &venueTestSettingRepo{
 			setting: &domain.EventSetting{
 				ID:                  uuid.New(),
 				EventID:             eventID,
@@ -143,7 +371,7 @@ func newVenueTestUsecase(
 				BookingLimitPerUser: 4,
 			},
 		},
-		cancellationRepo: &writableCancellationRepo{
+		cancellationRepo: &venueTestCancellationRepo{
 			cancellation: &domain.EventCancellation{
 				ID:                        uuid.New(),
 				EventID:                   eventID,
@@ -153,9 +381,9 @@ func newVenueTestUsecase(
 				RefundPercentage:          50,
 			},
 		},
-		contactRepo: &writableContactRepo{},
+		contactRepo: &venueTestContactRepo{},
 		venueRepo:   venueRepo,
-		ticketTypeRepo: &writableTicketTypeRepo{
+		ticketTypeRepo: &venueTestTicketTypeRepo{
 			types: []*domain.TicketType{
 				{
 					ID:                uuid.New(),
@@ -169,7 +397,7 @@ func newVenueTestUsecase(
 		},
 	}
 
-	uc := NewEventUsecase(&mockEventDetailsTxManager{repos: repos}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	uc := NewEventUsecase(&venueTestTxManager{repos: repos}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	uc.SetAppLocation(istLoc)
 	return uc, evRepo
 }
@@ -311,7 +539,7 @@ func TestEventUsecase_VenueValidation(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			in := buildValidCreateEventInput(userID, catID)
+			in := buildVenueTestCreateEventInput(userID, catID)
 			tc.mutate(&in)
 
 			err := validateCreateEventInput(in)
@@ -482,7 +710,7 @@ func TestEventUsecase_VenueResolution(t *testing.T) {
 			}
 
 			uc, evRepo := newVenueTestUsecase(t, userID, orgID, eventID, catID, venueRepo)
-			in := buildValidUpdateEventInput(userID, eventID, catID)
+			in := buildVenueTestUpdateEventInput(userID, eventID, catID)
 			tc.mutateInput(&in)
 
 			out, err := uc.UpdateEvent(context.Background(), in)
