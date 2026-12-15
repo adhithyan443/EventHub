@@ -571,8 +571,9 @@ func main() {
 	reportHandler.SetAppLocation(cfg.AppLocation)
 
 	// Router setup.
-	router := setupRouter(
+	router, err := setupRouter(
 		logger,
+		cfg.FrontendURL,
 		authHandler,
 		organizerApplicationHandler,
 		organizerProfileHandler,
@@ -603,6 +604,10 @@ func main() {
 		jwtService,
 		userRepo,
 	)
+	if err != nil {
+		logger.Error("router initialization failed", "error", err)
+		return
+	}
 
 	logger.Info(
 		"EventHub backend started",

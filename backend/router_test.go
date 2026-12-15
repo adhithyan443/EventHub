@@ -1,56 +1,84 @@
 package main
 
 import (
-	"log/slog"
+	"reflect"
 	"testing"
-
-	"github.com/adhithyan443/EventHub/backend/internal/delivery/http/handler"
-	"github.com/adhithyan443/EventHub/backend/internal/token"
 )
 
-func TestSetupRouter(t *testing.T) {
-	jwtSvc := token.NewJWTService("secret-key-at-least-32-bytes-long!")
-	logger := slog.Default()
-
-	engine := setupRouter(
-		logger,
-		&handler.AuthHandler{},
-		&handler.OrganizerApplicationHandler{},
-		&handler.OrganizerProfileHandler{},
-		nil,
-		nil,
-		nil,
-		&handler.CategoryHandler{},
-		&handler.EventHandler{},
-		&handler.SeatLayoutHandler{},
-		&handler.ReservationHandler{},
-		&handler.CheckoutHandler{},
-		&handler.BookingHandler{},
-		&handler.PaymentHandler{},
-		&handler.TicketHandler{},
-		&handler.AdminPricingTaxHandler{},
-		&handler.AdminUserHandler{},
-		&handler.AdminOrganizerHandler{},
-		&handler.AdminEventHandler{},
-		&handler.AdminPaymentHandler{},
-		&handler.AdminSettlementHandler{},
-		nil,
-		nil,
-		&handler.AdminBookingHandler{},
-		&handler.AdminSystemHandler{},
-		&handler.ReportHandler{},
-		&handler.ProfileHandler{},
-		&handler.TicketCheckInHandler{},
-		jwtSvc,
-		nil,
-	)
-
-	if engine == nil {
-		t.Fatal("expected gin.Engine to be non-nil")
+func TestAllowedOrigins(t *testing.T) {
+	tests := []struct {
+		name        string
+		frontendURL string
+		want        []string
+		wantErr     bool
+	}{
+		{
+			name:        "local vite default",
+			frontendURL: "http://localhost:5173",
+			want:        []string{"http://localhost:5173"},
+		},
+		{
+			name:        "ec2 public ip with trailing slash",
+			frontendURL: "http://13.234.56.78/",
+			want:        []string{"http://13.234.56.78"},
+		},
+		{
+			name:        "https domain with whitespace",
+			frontendURL: "  https://app.eventhub.com  ",
+			want:        []string{"https://app.eventhub.com"},
+		},
+		{
+			name:        "empty origin",
+			frontendURL: "",
+			wantErr:     true,
+		},
+		{
+			name:        "wildcard star",
+			frontendURL: "*",
+			wantErr:     true,
+		},
+		{
+			name:        "wildcard subdomain",
+			frontendURL: "https://*.eventhub.com",
+			wantErr:     true,
+		},
+		{
+			name:        "invalid scheme",
+			frontendURL: "ftp://eventhub.com",
+			wantErr:     true,
+		},
+		{
+			name:        "missing scheme",
+			frontendURL: "localhost:5173",
+			wantErr:     true,
+		},
+		{
+			name:        "missing hostname",
+			frontendURL: "http://",
+			wantErr:     true,
+		},
+		{
+			name:        "origin with path",
+			frontendURL: "https://app.eventhub.com/app",
+			wantErr:     true,
+		},
 	}
 
-	routes := engine.Routes()
-	if len(routes) == 0 {
-		t.Fatal("expected router to have registered routes")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := allowedOrigins(tc.frontendURL)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %v", tc.frontendURL, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.frontendURL, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

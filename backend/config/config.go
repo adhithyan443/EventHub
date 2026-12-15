@@ -29,10 +29,8 @@ type Config struct {
 
 	EncryptionKey string
 
-	AWSAccessKeyID     string
-	AWSSecretAccessKey string
-	AWSRegion          string
-	AWSS3Bucket        string
+	AWSRegion   string
+	AWSS3Bucket string
 
 	QRSecret string
 
@@ -99,14 +97,6 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	awsAccessKeyID, err := requiredEnv("AWS_ACCESS_KEY_ID")
-	if err != nil {
-		return Config{}, err
-	}
-	awsSecretAccessKey, err := requiredEnv("AWS_SECRET_ACCESS_KEY")
-	if err != nil {
-		return Config{}, err
-	}
 	awsRegion, err := requiredEnv("AWS_REGION")
 	if err != nil {
 		return Config{}, err
@@ -162,10 +152,8 @@ func Load() (Config, error) {
 
 		EncryptionKey: encryptionKey,
 
-		AWSAccessKeyID:     awsAccessKeyID,
-		AWSSecretAccessKey: awsSecretAccessKey,
-		AWSRegion:          awsRegion,
-		AWSS3Bucket:        awsS3Bucket,
+		AWSRegion:   awsRegion,
+		AWSS3Bucket: awsS3Bucket,
 
 		QRSecret: qrSecret,
 
