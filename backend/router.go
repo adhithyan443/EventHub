@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/adhithyan443/EventHub/backend/internal/delivery/http/handler"
@@ -15,6 +18,7 @@ import (
 
 func setupRouter(
 	logger *slog.Logger,
+	frontendURL string,
 	authHandler *handler.AuthHandler,
 	organizerApplicationHandler *handler.OrganizerApplicationHandler,
 	organizerProfileHandler *handler.OrganizerProfileHandler,
@@ -44,17 +48,19 @@ func setupRouter(
 	checkInHandler *handler.TicketCheckInHandler,
 	jwtService *token.JWTService,
 	userRepo domain.UserRepository,
-) *gin.Engine {
+) (*gin.Engine, error) {
+	origins, err := allowedOrigins(frontendURL)
+	if err != nil {
+		return nil, err
+	}
+
 	router := gin.New()
 
 	// Global middleware.
 	router.Use(
 
 		cors.New(cors.Config{
-			AllowOrigins: []string{
-				"http://localhost:5173",
-				"http://127.0.0.1:5173",
-			},
+			AllowOrigins: origins,
 			AllowMethods: []string{
 				http.MethodGet,
 				http.MethodPost,
@@ -123,7 +129,37 @@ func setupRouter(
 	registerTicketRoutes(router, ticketHandler, jwtService, userRepo)
 	registerProfileRoutes(router, profileHandler, jwtService, userRepo, logger)
 
-	return router
+	return router, nil
+}
+
+// allowedOrigins validates FRONTEND_URL and returns exact-match CORS origins.
+// Wildcards and malformed origins are rejected instead of falling back.
+func allowedOrigins(frontendURL string) ([]string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(frontendURL), "/")
+	if trimmed == "" {
+		return nil, fmt.Errorf("invalid FRONTEND_URL: origin cannot be empty")
+	}
+	if strings.Contains(trimmed, "*") {
+		return nil, fmt.Errorf("invalid FRONTEND_URL %q: wildcard origins are not allowed", frontendURL)
+	}
+
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid FRONTEND_URL %q: %w", frontendURL, err)
+	}
+
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("invalid FRONTEND_URL %q: scheme must be http or https", frontendURL)
+	}
+	if parsed.Hostname() == "" {
+		return nil, fmt.Errorf("invalid FRONTEND_URL %q: hostname is required", frontendURL)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return nil, fmt.Errorf("invalid FRONTEND_URL %q: must be an origin without path, query, or userinfo", frontendURL)
+	}
+
+	return []string{scheme + "://" + parsed.Host}, nil
 }
 
 func registerHealthRoutes(router *gin.Engine) {
