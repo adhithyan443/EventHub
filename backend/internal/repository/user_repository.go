@@ -205,11 +205,18 @@ func (r *UserRepository) List(filter domain.UserListFilter) (*domain.UserList, e
 }
 
 func userToModel(user *domain.User) models.UserModel {
+	var phone *string
+
+	normalizedPhone := strings.TrimSpace(user.Phone)
+	if normalizedPhone != "" {
+		phone = &normalizedPhone
+	}
+
 	return models.UserModel{
 		ID:           user.ID,
 		FullName:     user.FullName,
 		Email:        user.Email,
-		Phone:        user.Phone,
+		Phone:        phone,
 		PasswordHash: user.PasswordHash,
 		Role:         user.Role,
 		Status:       user.Status,
@@ -220,11 +227,17 @@ func userToModel(user *domain.User) models.UserModel {
 }
 
 func modelToUser(model *models.UserModel) domain.User {
+	var phone string
+
+	if model.Phone != nil {
+		phone = *model.Phone
+	}
+
 	return domain.User{
 		ID:           model.ID,
 		FullName:     model.FullName,
 		Email:        model.Email,
-		Phone:        model.Phone,
+		Phone:        phone,
 		PasswordHash: model.PasswordHash,
 		Role:         model.Role,
 		Status:       model.Status,
