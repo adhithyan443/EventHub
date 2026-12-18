@@ -1,0 +1,3 @@
+-- Intentionally no-op.
+-- Converting empty strings to NULL is not safely reversible
+-- because multiple users may now have NULL phone values.

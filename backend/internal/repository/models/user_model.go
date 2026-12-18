@@ -10,7 +10,7 @@ type UserModel struct {
 	ID           uuid.UUID `gorm:"type:uuid;primaryKey"`
 	FullName     string    `gorm:"type:varchar(100);not null"`
 	Email        string    `gorm:"type:varchar(255);uniqueIndex;not null"`
-	Phone        string    `gorm:"type:varchar(20);uniqueIndex"`
+	Phone        *string   `gorm:"type:varchar(20);uniqueIndex"`
 	PasswordHash string    `gorm:"type:varchar(255);not null"`
 	Role         string    `gorm:"type:varchar(20);not null"`
 	Status       string    `gorm:"type:varchar(20);not null"`
