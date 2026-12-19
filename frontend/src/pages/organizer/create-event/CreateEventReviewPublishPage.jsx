@@ -35,14 +35,21 @@ import {
 
 import imgDefaultBanner from "../../../assets/organizer/0b2568d2a1321299cd93ab73936efb2e8bc467fe.png";
 
+const isSellableSeat = (seat) => {
+  const status = String(seat?.status || "available").toLowerCase();
+  return status !== "gap" && status !== "disabled";
+};
+
+const getCategorySellableCapacity = (category) =>
+  (category?.rows || []).reduce(
+    (rowTotal, row) =>
+      rowTotal + (row.seats || []).filter(isSellableSeat).length,
+    0
+  );
+
 const getTotalSeatingCapacity = (categories) =>
-  categories.reduce(
-    (total, category) =>
-      total +
-      (category.rows || []).reduce(
-        (rowTotal, row) => rowTotal + (row.seats?.length || 0),
-        0
-      ),
+  (categories || []).reduce(
+    (total, category) => total + getCategorySellableCapacity(category),
     0
   );
 
@@ -97,10 +104,7 @@ export default function CreateEventReviewPublishPage() {
 
     const mappedTicketTypes = showSeatedLayout
       ? seatingCategories.map((cat, idx) => {
-          const catCapacity = (cat.rows || []).reduce(
-            (total, row) => total + (row.seats?.length || 0),
-            0
-          );
+          const catCapacity = getCategorySellableCapacity(cat);
           return {
             ID: cat.id || `preview-cat-${idx}`,
             Name: cat.name || `Section ${idx + 1}`,
@@ -158,6 +162,12 @@ export default function CreateEventReviewPublishPage() {
         }
       : null;
 
+    const estimatedRevenue = mappedTicketTypes.reduce(
+      (sum, ticket) =>
+        sum + Number(ticket.Price || 0) * Number(ticket.TotalQuantity || 0),
+      0
+    );
+
     return {
       Event: {
         Title: basicInformation.title || "Untitled Event",
@@ -214,7 +224,7 @@ export default function CreateEventReviewPublishPage() {
       TicketTypes: mappedTicketTypes,
       SeatLayout: mappedSeatLayout,
       Statistics: {
-        Revenue: 0,
+        Revenue: estimatedRevenue,
         TicketCapacity: totalCapacity,
         TicketsSold: 0,
         PercentageSold: 0,

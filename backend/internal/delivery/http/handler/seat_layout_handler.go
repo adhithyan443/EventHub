@@ -39,7 +39,7 @@ type createSeatLayoutRequest struct {
 type seatColumnRequest struct {
 	ID         *uuid.UUID `json:"id,omitempty"`
 	Label      string     `json:"label"`
-	OrderIndex int        `json:"order_index"`
+	OrderIndex *int       `json:"order_index"`
 }
 
 type createSectionRequest struct {

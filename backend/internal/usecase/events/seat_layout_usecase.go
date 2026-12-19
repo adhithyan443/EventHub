@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -43,7 +44,7 @@ type CreateSeatLayoutInput struct {
 type SeatColumnInput struct {
 	ID         *uuid.UUID
 	Label      string
-	OrderIndex int
+	OrderIndex *int
 }
 
 type SeatSectionInput struct {
@@ -85,7 +86,7 @@ type UpdateSeatLayoutInput struct {
 type UpdateSeatColumnInput struct {
 	ID         *uuid.UUID
 	Label      string
-	OrderIndex int
+	OrderIndex *int
 }
 
 type UpdateSeatSectionInput struct {
@@ -315,9 +316,9 @@ func createSeatLayout(
 			if label == "" {
 				label = GenerateDefaultAlphabeticLabel(idx)
 			}
-			orderIdx := colIn.OrderIndex
-			if orderIdx < 0 {
-				orderIdx = idx
+			orderIdx := idx
+			if colIn.OrderIndex != nil {
+				orderIdx = *colIn.OrderIndex
 			}
 
 			colID := uuid.New()
@@ -416,19 +417,17 @@ func createSeatLayout(
 
 					var colID *uuid.UUID
 					if item.ColumnID != nil && *item.ColumnID != uuid.Nil {
-						if _, ok := colByID[*item.ColumnID]; ok {
-							colIDCopy := *item.ColumnID
-							colID = &colIDCopy
+						if _, ok := colByID[*item.ColumnID]; !ok {
+							return nil, ErrInvalidSeatColumn
 						}
-					}
-					if colID == nil {
-						if c, ok := colByOrder[gridCol]; ok {
-							colIDCopy := c.ID
-							colID = &colIDCopy
-						} else if len(columnList) > 0 {
-							colIDCopy := columnList[0].ID
-							colID = &colIDCopy
-						}
+						colIDCopy := *item.ColumnID
+						colID = &colIDCopy
+					} else if c, ok := colByOrder[gridCol]; ok {
+						colIDCopy := c.ID
+						colID = &colIDCopy
+					} else if len(columnList) > 0 {
+						colIDCopy := columnList[0].ID
+						colID = &colIDCopy
 					}
 
 					status := domain.SeatStatusAvailable
@@ -507,7 +506,7 @@ func validateSeatColumns(columns []SeatColumnInput) error {
 	seenLabels := make(map[string]bool)
 	seenOrders := make(map[int]bool)
 
-	for _, col := range columns {
+	for idx, col := range columns {
 		label := strings.TrimSpace(col.Label)
 		if label == "" {
 			return ErrInvalidSeatColumn
@@ -518,13 +517,17 @@ func validateSeatColumns(columns []SeatColumnInput) error {
 		}
 		seenLabels[lower] = true
 
-		if col.OrderIndex < 0 {
+		orderIdx := idx
+		if col.OrderIndex != nil {
+			orderIdx = *col.OrderIndex
+		}
+		if orderIdx < 0 {
 			return ErrInvalidSeatColumn
 		}
-		if seenOrders[col.OrderIndex] {
+		if seenOrders[orderIdx] {
 			return ErrSeatColumnDuplicateOrder
 		}
-		seenOrders[col.OrderIndex] = true
+		seenOrders[orderIdx] = true
 	}
 	return nil
 }
@@ -758,6 +761,14 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 			}
 
 			// Identify incoming IDs and validate ownership
+			for _, colInput := range input.Columns {
+				if colInput.ID != nil {
+					if _, exists := existingColMap[*colInput.ID]; !exists {
+						return ErrSeatLayoutDuplicateID
+					}
+				}
+			}
+
 			existingSectionIDMap := make(map[uuid.UUID]domain.SeatSection)
 			for _, sec := range existingSections {
 				existingSectionIDMap[sec.ID] = sec
@@ -933,15 +944,21 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 			// Process Column Updates & Deletions
 			finalColumns := make([]domain.SeatColumn, 0)
 			colByOrder := make(map[int]domain.SeatColumn)
+			colByID := make(map[uuid.UUID]domain.SeatColumn)
 
 			if len(input.Columns) > 0 {
-				// Delete removed columns
+				// Delete removed columns first
 				for _, existingCol := range existingColumns {
 					if !inputColIDs[existingCol.ID] {
 						// Delete seats remaining in this column (already confirmed unbooked)
-						seatsInCol, _ := repos.SeatRepository().FindByColumnID(ctx, existingCol.ID)
+						seatsInCol, findErr := repos.SeatRepository().FindByColumnID(ctx, existingCol.ID)
+						if findErr != nil {
+							return findErr
+						}
 						for _, s := range seatsInCol {
-							_ = repos.SeatRepository().Delete(s.ID)
+							if delErr := repos.SeatRepository().Delete(s.ID); delErr != nil {
+								return delErr
+							}
 						}
 						if err := repos.SeatColumnRepository().Delete(existingCol.ID); err != nil {
 							return err
@@ -949,20 +966,61 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 					}
 				}
 
-				// Create / Update columns
+				// Build set of all existing and target labels so temporary labels cannot collide
+				usedLabels := make(map[string]bool, len(existingColumns)+len(input.Columns))
+				minOrder := 0
+				for _, c := range existingColumns {
+					usedLabels[strings.ToLower(strings.TrimSpace(c.Label))] = true
+					if c.OrderIndex < minOrder {
+						minOrder = c.OrderIndex
+					}
+				}
+				for _, colIn := range input.Columns {
+					usedLabels[strings.ToLower(strings.TrimSpace(colIn.Label))] = true
+				}
+
+				// Phase 1: Park retained columns at unique non-conflicting order_index and label
+				parkedCols := make(map[int]domain.SeatColumn, len(input.Columns))
+				tmpCounter := 0
+				for idx, colIn := range input.Columns {
+					if colIn.ID != nil {
+						existingCol := existingColMap[*colIn.ID]
+						var tmpLabel string
+						for {
+							tmpCounter++
+							candidate := fmt.Sprintf("__tmp_%d_%s", tmpCounter, existingCol.ID.String()[:8])
+							lowerCandidate := strings.ToLower(candidate)
+							if !usedLabels[lowerCandidate] {
+								usedLabels[lowerCandidate] = true
+								tmpLabel = candidate
+								break
+							}
+						}
+
+						existingCol.Label = tmpLabel
+						existingCol.OrderIndex = minOrder - 1 - idx
+						existingCol.UpdatedAt = time.Now()
+						if err := repos.SeatColumnRepository().Update(&existingCol); err != nil {
+							return err
+						}
+						parkedCols[idx] = existingCol
+					}
+				}
+
+				// Phase 2: Apply final column values and create new columns
 				for idx, colIn := range input.Columns {
 					label := strings.TrimSpace(colIn.Label)
 					if label == "" {
-						label = GenerateDefaultAlphabeticLabel(idx + 1)
+						label = GenerateDefaultAlphabeticLabel(idx)
 					}
-					orderIdx := colIn.OrderIndex
-					if orderIdx <= 0 {
-						orderIdx = idx + 1
+					orderIdx := idx
+					if colIn.OrderIndex != nil {
+						orderIdx = *colIn.OrderIndex
 					}
 
 					var currentCol *domain.SeatColumn
-					if colIn.ID != nil && existingColMap[*colIn.ID].ID != uuid.Nil {
-						existingCol := existingColMap[*colIn.ID]
+					if colIn.ID != nil {
+						existingCol := parkedCols[idx]
 						existingCol.Label = label
 						existingCol.OrderIndex = orderIdx
 						existingCol.UpdatedAt = time.Now()
@@ -985,13 +1043,15 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 
 					finalColumns = append(finalColumns, *currentCol)
 					colByOrder[currentCol.OrderIndex] = *currentCol
+					colByID[currentCol.ID] = *currentCol
 				}
 			} else {
-				// Keep existing columns or auto-generate
+				// Keep existing columns
 				if len(existingColumns) > 0 {
 					finalColumns = existingColumns
 					for _, c := range existingColumns {
 						colByOrder[c.OrderIndex] = c
+						colByID[c.ID] = c
 					}
 				}
 			}
@@ -1125,8 +1185,12 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 							gridCol := seatItem.GridCol
 
 							var colID *uuid.UUID
-							if seatItem.ColumnID != nil {
-								colID = seatItem.ColumnID
+							if seatItem.ColumnID != nil && *seatItem.ColumnID != uuid.Nil {
+								if _, ok := colByID[*seatItem.ColumnID]; !ok {
+									return ErrInvalidSeatColumn
+								}
+								colIDCopy := *seatItem.ColumnID
+								colID = &colIDCopy
 							} else if c, ok := colByOrder[gridCol]; ok {
 								colIDCopy := c.ID
 								colID = &colIDCopy
@@ -1190,8 +1254,9 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 								output.Seats = append(output.Seats, es)
 							}
 							for seatNum := existingCount + 1; seatNum <= desiredCount; seatNum++ {
+								gridCol := seatNum - 1
 								var colID *uuid.UUID
-								if c, ok := colByOrder[seatNum]; ok {
+								if c, ok := colByOrder[gridCol]; ok {
 									colIDCopy := c.ID
 									colID = &colIDCopy
 								}
@@ -1199,7 +1264,7 @@ func (u *SeatLayoutUsecase) UpdateSeatLayout(
 									ID:         uuid.New(),
 									RowID:      currentRow.ID,
 									ColumnID:   colID,
-									GridCol:    seatNum,
+									GridCol:    gridCol,
 									SeatNumber: seatNum,
 									Status:     domain.SeatStatusAvailable,
 								}
@@ -1360,7 +1425,7 @@ func validateUpdateSeatColumns(columns []UpdateSeatColumnInput) error {
 	seenOrders := make(map[int]bool)
 	seenColIDs := make(map[uuid.UUID]bool)
 
-	for _, col := range columns {
+	for idx, col := range columns {
 		label := strings.TrimSpace(col.Label)
 		if label == "" {
 			return ErrInvalidSeatColumn
@@ -1371,13 +1436,17 @@ func validateUpdateSeatColumns(columns []UpdateSeatColumnInput) error {
 		}
 		seenLabels[lower] = true
 
-		if col.OrderIndex < 0 {
+		orderIdx := idx
+		if col.OrderIndex != nil {
+			orderIdx = *col.OrderIndex
+		}
+		if orderIdx < 0 {
 			return ErrInvalidSeatColumn
 		}
-		if seenOrders[col.OrderIndex] {
+		if seenOrders[orderIdx] {
 			return ErrSeatColumnDuplicateOrder
 		}
-		seenOrders[col.OrderIndex] = true
+		seenOrders[orderIdx] = true
 
 		if col.ID != nil {
 			if *col.ID == uuid.Nil || seenColIDs[*col.ID] {
@@ -1407,7 +1476,7 @@ func isStructuralChange(
 			existingColMap[col.ID] = col
 		}
 
-		for _, colInput := range input.Columns {
+		for idx, colInput := range input.Columns {
 			if colInput.ID == nil {
 				return true
 			}
@@ -1415,7 +1484,11 @@ func isStructuralChange(
 			if !ok {
 				return true
 			}
-			if colInput.OrderIndex != existingCol.OrderIndex {
+			orderIdx := idx
+			if colInput.OrderIndex != nil {
+				orderIdx = *colInput.OrderIndex
+			}
+			if orderIdx != existingCol.OrderIndex {
 				return true
 			}
 		}
