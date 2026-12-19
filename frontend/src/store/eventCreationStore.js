@@ -1501,7 +1501,7 @@ const useEventCreationStore = create((set, get) => ({
     const cancellation = data.Cancellation || {};
     const contact = data.Contact || {};
     const ticketTypes = data.TicketTypes || [];
-    const seatLayout = data.SeatLayout || null;
+    const seatLayout = data.SeatLayout || data.seat_layout || null;
 
     const isOnline = event.EventType === LOCATION_TYPES.ONLINE;
     const ticketMode =
@@ -1514,11 +1514,7 @@ const useEventCreationStore = create((set, get) => ({
 
     // Hydrate seating categories if seat layout exists
     let seatingConfig = { ...initialSeatingConfig };
-    if (
-      seatLayout &&
-      Array.isArray(seatLayout.Sections) &&
-      seatLayout.Sections.length > 0
-    ) {
+    if (seatLayout) {
       const colors = [
         "#00685f",
         "#4648d4",

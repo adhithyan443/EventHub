@@ -149,6 +149,14 @@ export default function EventDetailsContent({
   });
   const summaryData = paymentDisplay.summary;
 
+  const previewEstimatedRevenue =
+    statistics?.Revenue ??
+    ticketTypes.reduce(
+      (sum, ticket) =>
+        sum + Number(ticket.Price || 0) * Number(ticket.TotalQuantity || 0),
+      0
+    );
+
   const ticketCapacity =
     statistics?.TicketCapacity ??
     ticketTypes.reduce(
@@ -228,6 +236,8 @@ export default function EventDetailsContent({
                 ? "—"
                 : paymentDisplay.status === "error"
                 ? "Unavailable"
+                : paymentDisplay.status === "preview"
+                ? formatCurrency(previewEstimatedRevenue)
                 : formatCurrency(summaryData?.gross_captured_amount ?? 0)}
             </span>
             <span className="text-xs text-[#565e74] mt-0.5">
