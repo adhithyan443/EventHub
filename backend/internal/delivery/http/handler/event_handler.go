@@ -149,7 +149,7 @@ type SeatLayoutRequest struct {
 type SeatColumnRequest struct {
 	ID         *uuid.UUID `json:"id,omitempty"`
 	Label      string     `json:"label"`
-	OrderIndex int        `json:"order_index"`
+	OrderIndex *int       `json:"order_index"`
 }
 
 type SeatSectionRequest struct {
